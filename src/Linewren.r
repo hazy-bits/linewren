@@ -89,7 +89,11 @@ resource 'MENU' (131) {
         "-", noIcon, noKey, noMark, plain;
         "Sidebar", noIcon, "1", noMark, plain;
         "Outline", noIcon, "2", noMark, plain;
+        "Preview", noIcon, "3", noMark, plain;
         "Focus Layout", noIcon, noKey, noMark, plain;
+        "-", noIcon, noKey, noMark, plain;
+        "Preview in Separate Window", noIcon, noKey, noMark, plain;
+        "HTML Preview", noIcon, noKey, noMark, plain;
         "-", noIcon, noKey, noMark, plain;
         "Line Focus", noIcon, noKey, noMark, plain;
         "Paragraph Focus", noIcon, noKey, noMark, plain;
@@ -99,6 +103,8 @@ resource 'MENU' (131) {
         "Show Word Count", noIcon, noKey, noMark, plain;
         "Show Character Count", noIcon, noKey, noMark, plain;
         "Hide Count", noIcon, noKey, noMark, plain;
+        "-", noIcon, noKey, noMark, plain;
+        "Monospace Editor", noIcon, noKey, noMark, plain;
     }
 };
 

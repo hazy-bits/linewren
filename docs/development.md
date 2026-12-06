@@ -6,13 +6,13 @@ Run the portable unit suite before a cross-build:
 ./scripts/test-local.sh
 ```
 
-The same suite is exposed as the flake check. The normal build and Mac OS 9
-smoke build are:
+The same suite is exposed as the flake check. Set `CLASSIC_MAC_GUEST` to the
+test guest's IP address before running the Mac OS 9 smoke suite.
 
 ```sh
 nix build .#checks.aarch64-darwin.local --no-link
 nix build .#powerpc .#powerpc-smoke --no-link
-nix run .#classic -- test 192.168.64.5
+nix run .#classic -- test "$CLASSIC_MAC_GUEST"
 ```
 
 Portable policies belong in small ISO C modules, with host tests in `tests/`.
@@ -61,7 +61,15 @@ and compare the saved bytes on the host.
    edits. Try Cancel and Save As, and compare the original and the copy.
 5. Open a locked file or a file on a read-only volume. Check the status on
    open, edit the text, and save a separate copy. Verify the original bytes.
-   Also check that a file over 192 KiB reports the size limit.
+   Check that 196,608 normalized UTF-16 units fit and an extra unit is rejected.
+   Exercise MacRoman text that expands when saved to UTF-8 and UTF-8 text with
+   a BOM and CRLF. Reopen the recovery copy and verify the original save format.
+6. Open a Markdown draft with a heading, link, task list, table, image, and
+   code block. Toggle **Monospace Editor** and check that the source keeps one
+   point size while retaining its syntax colors. Use **View > Preview** (**⌘3**)
+   and **Preview in Separate Window**. Type and undo in the source, scroll
+   each view, resize both windows, and close the preview. Relaunch to check
+   that the monospace setting survives.
 
 On all targets, put **mispelled** in a Markdown document and add typos
 inside an inline code span and a link destination. On Tiger and Leopard,

@@ -23,7 +23,7 @@ OSErr ReadTextFile(const FSSpec *file, Handle *bytes)
     if(error != noErr)
         return error;
     error = GetEOF(ref, &length);
-    if(error == noErr && length > kTextFileLimit)
+    if(error == noErr && length > kMaxEncodedTextBytes)
         error = kTextTooLargeErr;
     if(error == noErr) {
         *bytes = NewHandle(length);
@@ -48,7 +48,12 @@ OSErr ReadTextFile(const FSSpec *file, Handle *bytes)
 OSErr DecodeTextWithFormat(Handle bytes, Handle *text, TextFileFormat *format)
 {
     long length = GetHandleSize(bytes), used = 0;
-    *text = NewHandle(length * sizeof(uint16_t));
+    *text = NULL;
+    if(length > (format->macRoman ? 2 * kDocumentTextLimit : kMaxEncodedTextBytes))
+        return kTextTooLargeErr;
+    /* MacRoman is converted in place before its CRLF pairs are normalized. */
+    long capacity = !format->macRoman && length > kDocumentTextLimit ? kDocumentTextLimit : length;
+    *text = NewHandle(capacity * sizeof(uint16_t));
     if(*text == NULL)
         return memFullErr;
 
@@ -117,6 +122,11 @@ OSErr DecodeTextWithFormat(Handle bytes, Handle *text, TextFileFormat *format)
                 format->endings = kTextMixed;
             sawEnding = true;
         }
+        if(used + (code <= 0xffff ? 1 : 2) > kDocumentTextLimit) {
+            DisposeHandle(*text);
+            *text = NULL;
+            return kTextTooLargeErr;
+        }
         if(code <= 0xffff) {
             output[used++] = code == '\n' ? '\r' : (uint16_t)code;
         } else {
@@ -148,13 +158,12 @@ OSErr EncodeTextWithFormat(const uint16_t *input, unsigned length, TextFileForma
 {
     long used = format.bom && !format.macRoman ? 3 : 0;
     *bytes = NULL;
-    if(length > kTextFileLimit)
+    if(length > kDocumentTextLimit)
         return kTextTooLargeErr;
     if(format.endings == kTextMixed)
         return kTextMixedEndingsErr;
-    unsigned capacity = length * 3 + used;
-    if(capacity > kTextFileLimit)
-        capacity = kTextFileLimit;
+    unsigned capacity = format.macRoman
+        ? length * (format.endings == kTextCRLF ? 2 : 1) : length * 3 + used;
     *bytes = NewHandle(capacity);
     if(*bytes == NULL)
         return memFullErr;
@@ -211,8 +220,7 @@ OSErr EncodeTextWithFormat(const uint16_t *input, unsigned length, TextFileForma
         }
         return status;
     }
-    unsigned i;
-    for(i = 0; i < length; ++i) {
+    for(unsigned i = 0; i < length; ++i) {
         uint32_t code = input[i];
         if(code >= 0xd800 && code <= 0xdbff && i + 1 < length &&
            input[i + 1] >= 0xdc00 && input[i + 1] <= 0xdfff) {
@@ -227,8 +235,6 @@ OSErr EncodeTextWithFormat(const uint16_t *input, unsigned length, TextFileForma
         unsigned width = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
         if(code == '\r' && format.endings == kTextCRLF)
             width = 2;
-        if(used + width > capacity)
-            break;
         if(code < 0x80) {
             output[used++] = code == '\r' && format.endings == kTextLF ? '\n' : (uint8_t)code;
             if(width == 2)
@@ -244,14 +250,12 @@ OSErr EncodeTextWithFormat(const uint16_t *input, unsigned length, TextFileForma
         output[used++] = (code < 0x800 ? 0xc0 : 0x80) | ((code >> 6) & 0x3f);
         output[used++] = 0x80 | (code & 0x3f);
     }
-    if(i == length) {
-        SetHandleSize(*bytes, used);
-        if(MemError() == noErr)
-            return noErr;
-    }
+    SetHandleSize(*bytes, used);
+    if(MemError() == noErr)
+        return noErr;
     DisposeHandle(*bytes);
     *bytes = NULL;
-    return i == length ? memFullErr : kTextTooLargeErr;
+    return memFullErr;
 }
 
 OSErr EncodeTextUTF8(const uint16_t *input, unsigned length, Handle *bytes)
@@ -324,30 +328,37 @@ OSErr RenameClassicFile(FSSpec *file, ConstStr255Param name, ScriptCode script)
 }
 #endif
 
+OSErr CreateTemporarySibling(const FSSpec *file, OSType type, FSSpec *temporary)
+{
+    *temporary = *file;
+    unsigned long serial = TickCount();
+    OSErr error = dupFNErr;
+
+    /* FSpCreate claims the name without replacing an existing file. */
+    static const Str63 temporaryName = "\pLinewren-save-00000000.tmp";
+    for(unsigned attempt = 0; attempt < 16 && error == dupFNErr; ++attempt) {
+        unsigned long token = serial + attempt;
+        memcpy(temporary->name, temporaryName, temporaryName[0] + 1);
+        for(unsigned digit = 0; digit < 8; ++digit)
+            temporary->name[sizeof("Linewren-save-") + digit] =
+                "0123456789abcdef"[(token >> (28 - 4 * digit)) & 15];
+        error = FSpCreate(temporary, 'Lnwr', type, smSystemScript);
+    }
+    return error;
+}
+
 static OSErr WriteFile(const FSSpec *file, Handle bytes, Handle expected,
                        ScriptCode script, FSSpec *created)
 {
 #if TARGET_API_MAC_CARBON
     (void)script;
 #endif
-    FSSpec temp = *file;
-    unsigned long serial = TickCount();
-    OSErr error = dupFNErr;
-    short ref;
-
-    /* FSpCreate claims the name without replacing an existing file. */
-    static const Str63 temporaryName = "\pLinewren-save-00000000.tmp";
-    for(unsigned attempt = 0; attempt < 16 && error == dupFNErr; ++attempt) {
-        unsigned long token = serial + attempt;
-        memcpy(temp.name, temporaryName, temporaryName[0] + 1);
-        for(unsigned digit = 0; digit < 8; ++digit)
-            temp.name[sizeof("Linewren-save-") + digit] =
-                "0123456789abcdef"[(token >> (28 - 4 * digit)) & 15];
-        error = FSpCreate(&temp, 'Lnwr', 'TEXT', smSystemScript);
-    }
+    FSSpec temp;
+    OSErr error = CreateTemporarySibling(file, 'TEXT', &temp);
     if(error != noErr)
         return error;
 
+    short ref;
     error = FSpOpenDF(&temp, fsWrPerm, &ref);
     if(error == noErr) {
         long length = GetHandleSize(bytes);

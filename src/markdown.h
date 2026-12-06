@@ -13,7 +13,8 @@ enum {
     kMarkdownMuted = 1 << 7,
     kMarkdownMarker = 1 << 8,
     kMarkdownList = 1 << 9,
-    kMarkdownTask = 1 << 10
+    kMarkdownTask = 1 << 10,
+    kMarkdownTaskChecked = 1 << 11
 };
 
 /* One style per UTF-16 unit. Caller frees it. */
@@ -46,5 +47,20 @@ unsigned MarkdownLinkAt(const uint16_t *text, unsigned length, unsigned at,
 
 /* Replace non-prose with spaces, keeping the original UTF-16 offsets. */
 bool MarkdownSpellingText(const uint16_t *text, unsigned length, uint16_t *prose);
+
+typedef struct {
+    uint16_t *text, *styles;
+    unsigned length;
+} MarkdownPreview;
+
+/* These flags apply only to the native preview projection. */
+enum {
+    kPreviewIndentShift = 12, kPreviewIndentMask = 7 << kPreviewIndentShift, kPreviewMaxIndent = 4,
+    kPreviewQuote = 1 << 15, kPreviewTableCell = kMarkdownMarker | kMarkdownTaskChecked
+};
+enum { kPreviewAlignLeft, kPreviewAlignCenter, kPreviewAlignRight };
+
+/* Render native display text and parallel styles. Caller frees both arrays. */
+bool MarkdownRender(const uint16_t *text, unsigned length, unsigned limit, MarkdownPreview *out);
 
 #endif

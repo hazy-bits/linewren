@@ -16,6 +16,7 @@ typedef struct {
     unsigned char focusMode;
     Boolean outlineVisible;
     Boolean liveSpelling;
+    Boolean monospace;
     unsigned char counter;
     Rect window;
     Str63 font;
@@ -31,6 +32,7 @@ OSErr SettingsSave(const AppSettings *settings);
 void SettingsRememberFile(AppSettings *settings, const FSSpec *file);
 
 #ifdef LINEWREN_SMOKE_TEST
+const char *SettingsSmokeSave(void);
 Boolean SettingsSmokeRecent(const AppSettings *settings);
 #endif
 

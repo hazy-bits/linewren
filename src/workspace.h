@@ -32,8 +32,10 @@ OSErr WorkspaceAttachFolder(Workspace *workspace, WindowRef window, short volume
 void WorkspaceRestoreFolders(Workspace *workspace, WindowRef window,
                              const FSSpec *folders, unsigned count);
 unsigned WorkspaceCopyFolders(Workspace *workspace, FSSpec *folders, unsigned capacity);
-unsigned WorkspaceSearch(Workspace *workspace, const SearchField *query,
-                         FSSpec *files, unsigned capacity);
+Boolean WorkspaceBeginSearch(Workspace *workspace);
+/* Append matches and return true if another batch is needed. */
+Boolean WorkspaceSearchBatch(Workspace *workspace, const SearchField *query,
+                             FSSpec *files, unsigned capacity, unsigned *count);
 OSErr WorkspaceOpen(Editor *editor, WindowRef window, const FSSpec *file);
 OSErr WorkspaceOpenMacRoman(Editor *editor, WindowRef window, const FSSpec *file);
 void WorkspaceReload(Editor *editor, WindowRef window);
@@ -56,6 +58,7 @@ Boolean WorkspaceCanClose(Editor *editor, WindowRef window);
 #ifdef LINEWREN_SMOKE_TEST
 void WorkspaceSmokeReset(Workspace *workspace);
 const char *WorkspaceSmokeRecovery(Editor *editor, WindowRef window);
+const char *WorkspaceSmokeTextLimit(Editor *editor, WindowRef window);
 typedef const char *(*WorkspaceSmokeCheck)(WindowRef, const FSSpec *, const FSSpec *);
 const char *WorkspaceSmokeTest(Editor *editor, WindowRef window, WorkspaceSmokeCheck check);
 #endif

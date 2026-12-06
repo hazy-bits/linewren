@@ -57,6 +57,7 @@
               mkdir -p "$out/Linewren"
               cp ${powerpc}/Linewren.bin "$out/Linewren/"
               cp ${./LICENSE} "$out/Linewren/LICENSE.txt"
+              cp ${./vendor/md4c/LICENSE.md} "$out/Linewren/MD4C License.txt"
               cp ${./vendor/myspell/license.readme} "$out/Linewren/MySpell License.txt"
               cp ${./vendor/myspell/CONTRIBUTORS} "$out/Linewren/MySpell Contributors.txt"
               cp ${./vendor/myspell/README_en_US.txt} "$out/Linewren/English Dictionary License.txt"
