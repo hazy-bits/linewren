@@ -1,5 +1,6 @@
 #include "mac-toolbox.h"
 #include "editor.h"
+#include "html-preview.h"
 #include "settings.h"
 #include "text-files.h"
 #include "workspace.h"
@@ -17,6 +18,7 @@
 #include <Devices.h>
 #include <AppleEvents.h>
 #include <AERegistry.h>
+#include <Appearance.h>
 #include <ATSUnicode.h>
 #include <TextServices.h>
 #include <Dialogs.h>
@@ -98,6 +100,41 @@ static OSStatus ZoomDocument(WindowRef window, short part);
 static Rect gNextWindowRect;
 static Boolean gRunning = true;
 static AppSettings gSettings;
+typedef struct PreviewView {
+    struct PreviewView *next;
+    WindowRef owner, window;
+    Editor *reader;
+    HTMLPreview *html;
+    unsigned splitRatio;
+    unsigned long dividerClickAt;
+    Point dividerClickPoint;
+    Boolean dividerClicked;
+    unsigned revision, documentVersion;
+    Boolean checked, ready, hiddenForFocus;
+    unsigned long checkedAt;
+#if TARGET_API_MAC_CARBON
+    CFStringRef title;
+#else
+    Str255 title;
+#endif
+} PreviewView;
+static PreviewView *gPreviews;
+
+static PreviewView *FindPreview(WindowRef window)
+{
+    for(PreviewView *preview = gPreviews; preview != NULL; preview = preview->next) {
+        if(window == preview->owner || window == preview->window)
+            return preview;
+    }
+    return NULL;
+}
+
+static Boolean IsPreviewWindow(WindowRef window)
+{
+    PreviewView *preview = FindPreview(window);
+    return preview != NULL && window != preview->owner;
+}
+
 #if TARGET_API_MAC_CARBON
 static RgnHandle gPaintRegion;
 #endif
@@ -105,7 +142,7 @@ static RgnHandle gPaintRegion;
 enum { kQuickResultLimit = 8, kQuickRowHeight = 18, kQuickFieldHeight = 28 };
 enum { kPanelInset = 6, kPanelWidth = 360 };
 static struct {
-    Boolean visible;
+    Boolean visible, searching;
     WindowRef window;
     SearchField query;
     FSSpec files[kQuickResultLimit];
@@ -126,8 +163,9 @@ static struct {
 
 enum {
     kLightTheme = 1, kDarkTheme = 2, kSidebarItem = 4, kOutlineItem = 5,
-    kFocusItem = 6, kLineFocusItem = 8, kParagraphFocusItem = 9,
-    kTypewriterItem = 11, kFirstCounterItem = 13
+    kSplitPreviewItem = 6, kFocusItem = 7, kWindowPreviewItem = 9, kHTMLPreviewItem = 10,
+    kLineFocusItem = 12, kParagraphFocusItem = 13, kTypewriterItem = 15,
+    kFirstCounterItem = 17, kMonospaceItem = 21
 };
 static Boolean gSidebarVisible = true;
 static Boolean gFocusMode;
@@ -164,6 +202,7 @@ static void UpdateThemeMenu(void)
     CheckMenuItem(menu, kLineFocusItem, gSettings.focusMode == kEditorFocusLine);
     CheckMenuItem(menu, kParagraphFocusItem, gSettings.focusMode == kEditorFocusParagraph);
     CheckMenuItem(menu, kOutlineItem, gSettings.outlineVisible);
+    CheckMenuItem(menu, kMonospaceItem, gSettings.monospace);
     for(short i = kCounterWords; i <= kCounterHidden; ++i)
         CheckMenuItem(menu, kFirstCounterItem + i, gSettings.counter == i);
 }
@@ -173,6 +212,16 @@ static const short kSizes[] = {10, 12, 13, 14, 16, 18, 20, 24};
 static EditorTypography gTypography;
 static MenuRef gFontMenu, gSizeMenu;
 static short gFontItem;
+
+static EditorTypography SourceTypography(void)
+{
+    EditorTypography typography = gTypography;
+    if(gSettings.monospace)
+        typography.monospace = EditorMonospaceFamily(&typography.family);
+    if(!typography.monospace)
+        typography.family = gTypography.family;
+    return typography;
+}
 
 static short FindFontItem(ConstStr255Param name)
 {
@@ -196,8 +245,14 @@ static short SizeItem(short points)
 
 static void UpdateTypographyMenus(void)
 {
+    short selected = gFontItem;
+    if(gSettings.monospace) {
+        Str255 name;
+        GetFontName(SourceTypography().family, name);
+        selected = FindFontItem(name);
+    }
     for(short item = 1, count = CountMenuItems(gFontMenu); item <= count; ++item)
-        CheckMenuItem(gFontMenu, item, item == gFontItem);
+        CheckMenuItem(gFontMenu, item, item == selected);
     short size = SizeItem(gTypography.points);
     short last = CountMenuItems(gSizeMenu);
     for(short item = kFirstSizeItem; item <= last; ++item)
@@ -331,7 +386,8 @@ static void RefreshDocumentMenus(void)
     while(CountMenuItems(gWindowMenu) >= kFirstDocumentItem)
         DeleteMenuItem(gWindowMenu, CountMenuItems(gWindowMenu));
     for(WindowRef window = FirstWindow(); window != NULL; window = GetNextWindow(window)) {
-        if(GetDocument(window) != NULL) {
+        Editor *editor = GetDocument(window);
+        if(editor != NULL || (!gFocusMode && IsPreviewWindow(window))) {
 #if TARGET_API_MAC_CARBON
             CFStringRef unicodeTitle;
             if(CopyWindowTitleAsCFString(window, &unicodeTitle) == noErr) {
@@ -343,8 +399,11 @@ static void RefreshDocumentMenus(void)
             {
                 Str255 title;
                 GetWTitle(window, title);
-                AppendFilenameLabel(gWindowMenu, title,
-                    WorkspaceCurrentFile(EditorWorkspace(GetDocument(window))));
+                if(editor != NULL)
+                    AppendFilenameLabel(gWindowMenu, title,
+                        WorkspaceCurrentFile(EditorWorkspace(editor)));
+                else
+                    AppendMenuLabel(gWindowMenu, title);
             }
             CheckMenuItem(gWindowMenu, CountMenuItems(gWindowMenu), window == FrontWindow());
         }
@@ -359,11 +418,24 @@ static void SelectDocument(WindowRef window)
 }
 
 enum { kOutlineWidth = 148, kOutlineFirstRow = 4, kOutlineRowHeight = 16, kOutlinePager = 22 };
+enum { kSplitScale = 1000, kMinimumSplitPane = 140 };
 
-static Rect EditorBounds(WindowRef window)
+static Boolean SplitPreview(WindowRef window)
+{
+    PreviewView *preview = FindPreview(window);
+    return !gFocusMode && preview != NULL && preview->owner == window && preview->window == window;
+}
+
+static Boolean SidebarShown(WindowRef window)
+{
+    return gSidebarVisible && !gFocusMode &&
+           (!SplitPreview(window) || WindowCanvas(window).right >= kSidebarWidth + 400);
+}
+
+static Rect DocumentBounds(WindowRef window)
 {
     Rect bounds = WindowCanvas(window);
-    if(gSidebarVisible && !gFocusMode)
+    if(SidebarShown(window))
         bounds.left += kSidebarWidth;
     if(!gFocusMode)
         bounds.bottom -= 23;
@@ -372,6 +444,64 @@ static Rect EditorBounds(WindowRef window)
     bounds.top += 17;
     bounds.bottom -= 17;
     return bounds;
+}
+
+static Rect PreviewSplitArea(WindowRef window)
+{
+    Rect area = WindowCanvas(window);
+    if(SidebarShown(window))
+        area.left += kSidebarWidth + 1;
+    return area;
+}
+
+static short ClampPreviewDivider(Rect area, short divider)
+{
+    short minimum = (area.right - area.left) / 2;
+    if(minimum > kMinimumSplitPane)
+        minimum = kMinimumSplitPane;
+    if(divider < area.left + minimum)
+        return area.left + minimum;
+    if(divider > area.right - minimum)
+        return area.right - minimum;
+    return divider;
+}
+
+static short PreviewDivider(WindowRef window)
+{
+    Rect area = PreviewSplitArea(window);
+    PreviewView *preview = FindPreview(window);
+    unsigned ratio = preview != NULL ? preview->splitRatio : kSplitScale / 2;
+    short width = ((long)(area.right - area.left) * ratio + kSplitScale / 2) / kSplitScale;
+    return ClampPreviewDivider(area, area.left + width);
+}
+
+static Rect PreviewDividerHitBounds(WindowRef window)
+{
+    Rect view = DocumentBounds(window);
+    short divider = PreviewDivider(window);
+    return (Rect){view.top - 6, divider - 2, view.bottom, divider + 5};
+}
+
+static Rect EditorBounds(WindowRef window)
+{
+    Rect view = DocumentBounds(window);
+    if(SplitPreview(window))
+        view.right = PreviewDivider(window) - 2;
+    return view;
+}
+
+static Rect PreviewBounds(WindowRef window, Boolean split)
+{
+    Rect view = split ? DocumentBounds(window) : WindowCanvas(window);
+    if(split)
+        view.left = PreviewDivider(window) + 22;
+    else {
+        view.left += 20;
+        view.right -= 2;
+        view.top += 15;
+        view.bottom -= 17;
+    }
+    return view;
 }
 
 static Rect OutlineBounds(Rect view)
@@ -390,6 +520,276 @@ static void LayoutEditor(WindowRef window)
     Rect view = EditorBounds(window);
     Rect outline = OutlineBounds(view);
     EditorResize(GetDocument(window), &view, &outline);
+    if(SplitPreview(window)) {
+        Rect bounds = PreviewBounds(window, true);
+        EditorResize(FindPreview(window)->reader, &bounds, NULL);
+    }
+}
+
+static void SetPreviewSplitRatio(WindowRef window, unsigned ratio)
+{
+    PreviewView *preview = FindPreview(window);
+    if(preview->splitRatio == ratio)
+        return;
+    preview->splitRatio = ratio;
+    SetWindowProperty(window, 'Lnwr', 'splt', sizeof(ratio), &ratio);
+    LayoutEditor(window);
+    Rect area = PreviewSplitArea(window);
+    area.bottom -= 23;
+    InvalidateRect(&area);
+}
+
+static void ResizePreviewDivider(WindowRef window, short divider)
+{
+    Rect area = PreviewSplitArea(window);
+    short width = area.right - area.left;
+    divider = ClampPreviewDivider(area, divider);
+    if(width <= 0 || divider == PreviewDivider(window))
+        return;
+    SetPreviewSplitRatio(window, ((long)(divider - area.left) * kSplitScale + width / 2) / width);
+}
+
+static void ClickPreviewDivider(WindowRef window, Point point, unsigned long when)
+{
+    PreviewView *preview = FindPreview(window);
+    if(preview->dividerClicked && when - preview->dividerClickAt <= GetDblTime() &&
+       abs(point.h - preview->dividerClickPoint.h) <= 4 &&
+       abs(point.v - preview->dividerClickPoint.v) <= 4) {
+        preview->dividerClicked = false;
+        SetPreviewSplitRatio(window, kSplitScale / 2);
+    } else {
+        preview->dividerClicked = true;
+        preview->dividerClickAt = when;
+        preview->dividerClickPoint = point;
+    }
+}
+
+static void TrackPreviewDivider(WindowRef window, Point point, unsigned long when)
+{
+    RgnHandle region = NewRgn();
+    if(region == NULL)
+        return;
+    short divider = PreviewDivider(window), grab = point.h - divider;
+    Rect guide = PreviewDividerHitBounds(window);
+    guide.left = divider;
+    guide.right = divider + 1;
+    RectRgn(region, &guide);
+    Rect area = PreviewSplitArea(window);
+    Rect limits = {guide.top, ClampPreviewDivider(area, area.left) + grab,
+                   guide.bottom, ClampPreviewDivider(area, area.right) + grab + 1};
+    Rect slop = WindowCanvas(window);
+    InsetRect(&slop, -16, -16);
+    unsigned long delta = DragGrayRgn(region, point, &limits, &slop, hAxisOnly, NULL);
+    DisposeRgn(region);
+    if(delta == 0) {
+        ClickPreviewDivider(window, point, when);
+    } else {
+        FindPreview(window)->dividerClicked = false;
+        if(delta != 0x80008000UL)
+            ResizePreviewDivider(window, divider + (short)delta);
+    }
+}
+
+static void UpdatePreviewTitle(PreviewView *preview)
+{
+    if(preview->window == preview->owner)
+        return;
+#if TARGET_API_MAC_CARBON
+    CFStringRef title;
+    if(CopyWindowTitleAsCFString(preview->owner, &title) != noErr)
+        return;
+    if(preview->title == NULL || !CFEqual(title, preview->title)) {
+        CFStringRef format = preview->html != NULL ? CFSTR("HTML Preview: %@") : CFSTR("Preview: %@");
+        CFStringRef label = CFStringCreateWithFormat(NULL, NULL, format, title);
+        if(label != NULL) {
+            SetWindowTitleWithCFString(preview->window, label);
+            CFRelease(label);
+            if(preview->title != NULL)
+                CFRelease(preview->title);
+            preview->title = CFRetain(title);
+        }
+    }
+    CFRelease(title);
+#else
+    Str255 title, label;
+    ConstStr255Param prefix = preview->html != NULL ? "\pHTML Preview: " : "\pPreview: ";
+    memcpy(label, prefix, prefix[0] + 1);
+    GetWTitle(preview->owner, title);
+    if(!EqualString(title, preview->title, true, true)) {
+        memcpy(preview->title, title, title[0] + 1);
+        unsigned length = title[0] < 255 - label[0] ? title[0] : 255 - label[0];
+        memcpy(label + label[0] + 1, title + 1, length);
+        label[0] += length;
+        SetWTitle(preview->window, label);
+    }
+#endif
+}
+
+static void RefreshPreview(PreviewView *preview)
+{
+    unsigned long now = TickCount();
+    if(preview->checked && now - preview->checkedAt < 12)
+        return;
+    preview->checkedAt = now;
+    UpdatePreviewTitle(preview);
+    Editor *source = GetDocument(preview->owner);
+    unsigned revision = EditorRevision(source), document = EditorDocumentVersion(source);
+    if(preview->checked && preview->revision == revision)
+        return;
+    SetPortWindowPort(preview->window);
+    Boolean wasReady = preview->ready;
+    Boolean split = preview->window == preview->owner;
+    preview->ready = EditorIsMarkdown(source) &&
+        (preview->html != NULL
+            ? HTMLPreviewLoad(preview->html, source, &kThemes[gTheme - 1])
+            : EditorRenderPreview(preview->reader, source,
+                wasReady && document == preview->documentVersion));
+    if(!preview->ready && (wasReady || !preview->checked || document != preview->documentVersion)) {
+        Rect bounds = PreviewBounds(preview->window, split);
+        InvalidateRect(&bounds);
+    }
+    preview->revision = revision;
+    preview->documentVersion = document;
+    preview->checked = true;
+}
+
+static void UpdatePreviewVisibility(void)
+{
+    for(PreviewView *preview = gPreviews; preview != NULL; preview = preview->next) {
+        if(gFocusMode && preview->owner == preview->window) {
+            SetPortWindowPort(preview->window);
+            EditorHidePreview(preview->reader);
+        } else if(gFocusMode) {
+            preview->hiddenForFocus = IsWindowVisible(preview->window);
+            if(preview->hiddenForFocus) {
+                if(preview->html != NULL) {
+                    SetPortWindowPort(preview->window);
+                    HTMLPreviewActivate(preview->html, false);
+                }
+                HideWindow(preview->window);
+            }
+        } else {
+            if(preview->hiddenForFocus)
+                ShowWindow(preview->window);
+            preview->hiddenForFocus = false;
+            preview->checkedAt = TickCount() - 12;
+            RefreshPreview(preview);
+        }
+    }
+}
+
+static WindowRef NewPreviewWindow(WindowRef owner)
+{
+    Rect screen = MainScreenBounds(), canvas = WindowCanvas(owner);
+    short screenWidth = screen.right - screen.left;
+    short width = screenWidth / 2 - 16;
+    if(width > 560)
+        width = 560;
+    short left = screen.right - width - 12;
+    short height = canvas.bottom;
+    if(height > screen.bottom - screen.top - GetMBarHeight() - 52)
+        height = screen.bottom - screen.top - GetMBarHeight() - 52;
+    short top = screen.top + GetMBarHeight() + 36;
+    Rect bounds = {top, left, top + height, left + width};
+    WindowRef window;
+#if TARGET_API_MAC_CARBON
+    if(CreateNewWindow(kDocumentWindowClass, kWindowStandardDocumentAttributes,
+                       &bounds, &window) != noErr)
+        return NULL;
+    SetWTitle(window, "\pMarkdown Preview");
+#else
+    window = NewCWindow(NULL, &bounds, "\pMarkdown Preview", false, zoomDocProc,
+                        (WindowPtr)-1, true, 0);
+#endif
+    if(window != NULL)
+        SetWRefCon(window, 0);
+    return window;
+}
+
+static void DisposePreview(PreviewView *preview)
+{
+    PreviewView **link = &gPreviews;
+    while(*link != preview)
+        link = &(*link)->next;
+    *link = preview->next;
+    SetPortWindowPort(preview->window);
+    if(preview->html != NULL)
+        HTMLPreviewDelete(preview->html);
+    else
+        EditorDelete(preview->reader);
+    if(preview->window != preview->owner)
+        DisposeWindow(preview->window);
+    SetPortWindowPort(preview->owner);
+#if TARGET_API_MAC_CARBON
+    if(preview->title != NULL)
+        CFRelease(preview->title);
+#endif
+    free(preview);
+}
+
+static void TogglePreview(WindowRef window, short mode)
+{
+    if(gFocusMode)
+        return;
+    PreviewView *old = FindPreview(window);
+    WindowRef owner = old != NULL ? old->owner : window;
+    Boolean split = mode == kSplitPreviewItem, html = mode == kHTMLPreviewItem;
+    Boolean wasSplit = old != NULL && old->window == owner;
+    if(old != NULL && wasSplit == split && (old->html != NULL) == html) {
+        DisposePreview(old);
+        SetPortWindowPort(owner);
+        LayoutEditor(owner);
+        InvalidateWindow(owner);
+        return;
+    }
+    Editor *source = GetDocument(owner);
+    if(source == NULL || !EditorIsMarkdown(source))
+        return;
+    PreviewView *preview = calloc(1, sizeof(*preview));
+    if(preview == NULL) {
+        SysBeep(1);
+        return;
+    }
+    preview->owner = owner;
+    if(GetWindowProperty(owner, 'Lnwr', 'splt', sizeof(preview->splitRatio),
+                         NULL, &preview->splitRatio) != noErr)
+        preview->splitRatio = kSplitScale / 2;
+    preview->window = split ? owner : NewPreviewWindow(owner);
+    if(preview->window != NULL) {
+        SetPortWindowPort(preview->window);
+        Rect bounds = PreviewBounds(preview->window, split);
+        if(html)
+            preview->html = HTMLPreviewNew(preview->window, &bounds);
+        else
+            preview->reader = EditorNewPreview(preview->window, &bounds);
+    }
+    if(preview->reader == NULL && preview->html == NULL) {
+        if(!split && preview->window != NULL)
+            DisposeWindow(preview->window);
+        free(preview);
+        SetPortWindowPort(owner);
+        SysBeep(1);
+        return;
+    }
+    if(old != NULL)
+        DisposePreview(old);
+    preview->next = gPreviews;
+    gPreviews = preview;
+    SetPortWindowPort(preview->window);
+    if(preview->reader != NULL) {
+        EditorSetTheme(preview->reader, &kThemes[gTheme - 1]);
+        EditorSetTypography(preview->reader, gTypography);
+    }
+    SetPortWindowPort(owner);
+    LayoutEditor(owner);
+    InvalidateWindow(owner);
+    RefreshPreview(preview);
+    if(!split) {
+        ShowWindow(preview->window);
+        SelectDocument(preview->window);
+    } else {
+        SelectDocument(owner);
+    }
 }
 
 static void InvalidateFooter(WindowRef window)
@@ -504,7 +904,7 @@ static WindowRef NewDocument(OSStatus *outStatus)
     EditorSetTheme(editor, &kThemes[gTheme - 1]);
     WorkspaceRestoreFolders(EditorWorkspace(editor), window,
                             gSettings.roots, gSettings.rootCount);
-    EditorSetTypography(editor, gTypography);
+    EditorSetTypography(editor, SourceTypography());
     EditorSetTypewriter(editor, gSettings.typewriter);
     EditorSetFocusMode(editor, gSettings.focusMode);
     EditorSetLiveSpelling(editor, gSettings.liveSpelling);
@@ -552,6 +952,9 @@ static void ApplySettings(void)
         gTypography.points = gSettings.points;
     if(gSettings.lineSpacing >= -8 && gSettings.lineSpacing <= 8)
         gTypography.lineSpacing = gSettings.lineSpacing;
+    short monoFamily;
+    if(!EditorMonospaceFamily(&monoFamily))
+        gSettings.monospace = false;
     UpdateTypographyMenus();
     UpdateThemeMenu();
 }
@@ -590,6 +993,13 @@ static void CloseDocument(WindowRef window)
 
     if(window == NULL)
         return;
+    PreviewView *preview = FindPreview(window);
+    if(preview != NULL) {
+        Boolean detached = window != preview->owner;
+        DisposePreview(preview);
+        if(detached)
+            return;
+    }
     editor = GetDocument(window);
     if(editor != NULL) {
         if(gTrackDrop != NULL)
@@ -702,7 +1112,7 @@ static void ChooseDocument(WindowRef window, Boolean macRoman)
 
 static Rect QuickOpenBounds(WindowRef window)
 {
-    Rect view = EditorBounds(window), bounds;
+    Rect view = DocumentBounds(window), bounds;
     Rect outline = OutlineBounds(view);
     if(!EmptyRect(&outline))
         view.right = outline.left;
@@ -754,7 +1164,7 @@ static OSErr ReadDropFile(DragRef drag, DragItemRef item, FSSpec *file)
         return noErr;
     }
 #if TARGET_API_MAC_CARBON
-    Handle data = ReadDropData(drag, item, kDropFileURL, kTextFileLimit);
+    Handle data = ReadDropData(drag, item, kDropFileURL, kDocumentTextLimit);
     if(data != NULL) {
         HLock(data);
         CFURLRef url = CFURLCreateWithBytes(NULL, (const UInt8 *)*data, GetHandleSize(data),
@@ -799,7 +1209,13 @@ static Rect DropTarget(WindowRef window, Point point, unsigned kinds)
     Rect canvas = WindowCanvas(window);
     if(!gFocusMode)
         canvas.bottom -= 23;
-    if(gSidebarVisible && !gFocusMode) {
+    if(SplitPreview(window)) {
+        short divider = EditorBounds(window).right;
+        if(point.h >= divider)
+            return (Rect){0};
+        canvas.right = divider;
+    }
+    if(SidebarShown(window)) {
         Rect sidebar = canvas;
         sidebar.right = kSidebarWidth;
         if(PtInRect(point, &sidebar))
@@ -855,7 +1271,8 @@ static unsigned ProcessDrop(DragRef drag, WindowRef window, const Point *point)
             else
                 WorkspaceOpenError(EditorWorkspace(editor), window, error);
         } else {
-            Handle data = ReadDropData(drag, item, flavor, 2 * kTextFileLimit);
+            Size limit = flavor == 'utf8' ? kMaxEncodedTextBytes : 2 * kDocumentTextLimit;
+            Handle data = ReadDropData(drag, item, flavor, limit);
             if(data == NULL)
                 continue;
             SetPortWindowPort(window);
@@ -1014,24 +1431,43 @@ static OSErr ReceiveDrop(WindowRef window, void *refcon, DragRef drag)
     return accepted != 0 ? noErr : dragNotAcceptedErr;
 }
 
+static void InvalidateQuickOpen(Rect before)
+{
+    Rect after = QuickOpenBounds(gQuickOpen.window);
+    UnionRect(&before, &after, &after);
+    SetPortWindowPort(gQuickOpen.window);
+    InvalidateRect(&after);
+}
+
+static void AdvanceQuickOpen(void)
+{
+    if(!gQuickOpen.searching)
+        return;
+    Editor *editor = GetDocument(gQuickOpen.window);
+    if(editor == NULL)
+        return;
+    unsigned previous = gQuickOpen.count;
+    Rect before = QuickOpenBounds(gQuickOpen.window);
+    gQuickOpen.searching = WorkspaceSearchBatch(EditorWorkspace(editor), &gQuickOpen.query,
+                                               gQuickOpen.files, kQuickResultLimit, &gQuickOpen.count);
+#if !TARGET_API_MAC_CARBON
+    for(unsigned i = previous; i < gQuickOpen.count; ++i)
+        gQuickOpen.filenameFonts[i] = WorkspaceFilenameFont(&gQuickOpen.files[i]);
+#endif
+    if(gQuickOpen.count != previous || (!gQuickOpen.searching && gQuickOpen.count == 0))
+        InvalidateQuickOpen(before);
+}
+
 static void RefreshQuickOpen(void)
 {
     Editor *editor = GetDocument(gQuickOpen.window);
     if(editor == NULL)
         return;
-    gQuickOpen.count = gQuickOpen.query.length == 0 ? 0 :
-        WorkspaceSearch(EditorWorkspace(editor), &gQuickOpen.query,
-                        gQuickOpen.files, kQuickResultLimit);
-#if !TARGET_API_MAC_CARBON
-    for(unsigned i = 0; i < gQuickOpen.count; ++i)
-        gQuickOpen.filenameFonts[i] = WorkspaceFilenameFont(&gQuickOpen.files[i]);
-#endif
-    if(gQuickOpen.count == 0)
-        gQuickOpen.selected = 0;
-    else if(gQuickOpen.selected >= gQuickOpen.count)
-        gQuickOpen.selected = gQuickOpen.count - 1;
-    SetPortWindowPort(gQuickOpen.window);
-    InvalidateWindow(gQuickOpen.window);
+    Rect before = QuickOpenBounds(gQuickOpen.window);
+    gQuickOpen.count = gQuickOpen.selected = 0;
+    gQuickOpen.searching = gQuickOpen.query.length != 0 && WorkspaceBeginSearch(EditorWorkspace(editor));
+    AdvanceQuickOpen();
+    InvalidateQuickOpen(before);
 }
 
 static void DismissQuickOpen(void)
@@ -1040,6 +1476,7 @@ static void DismissQuickOpen(void)
         return;
     WindowRef window = gQuickOpen.window;
     gQuickOpen.visible = false;
+    gQuickOpen.searching = false;
     gQuickOpen.window = NULL;
     Editor *editor = GetDocument(window);
     if(editor != NULL) {
@@ -1142,6 +1579,40 @@ static void UpdateMenus(void)
     WindowRef window = FrontWindow();
     Editor *editor = GetDocument(window);
     Boolean hasEditor = editor != NULL;
+    PreviewView *preview = FindPreview(window);
+    Boolean hasPreviewWindow = preview != NULL && window != preview->owner;
+    Editor *source = hasPreviewWindow ? GetDocument(preview->owner) : editor;
+    Boolean split = preview != NULL && preview->window == preview->owner;
+    Boolean html = preview != NULL && preview->html != NULL;
+    Boolean canPreview = source != NULL && EditorIsMarkdown(source);
+    MenuRef viewMenu = GetMenu(kViewMenu);
+    CheckMenuItem(viewMenu, kSplitPreviewItem, split);
+    CheckMenuItem(viewMenu, kWindowPreviewItem, preview != NULL && !split && !html);
+    CheckMenuItem(viewMenu, kHTMLPreviewItem, html);
+    if(gFocusMode) {
+        DisableMenuItem(viewMenu, kSidebarItem);
+        DisableMenuItem(viewMenu, kOutlineItem);
+    } else {
+        EnableMenuItem(viewMenu, kSidebarItem);
+        EnableMenuItem(viewMenu, kOutlineItem);
+    }
+    if(!gFocusMode && (canPreview || split))
+        EnableMenuItem(viewMenu, kSplitPreviewItem);
+    else
+        DisableMenuItem(viewMenu, kSplitPreviewItem);
+    if(!gFocusMode && (canPreview || (preview != NULL && !split && !html)))
+        EnableMenuItem(viewMenu, kWindowPreviewItem);
+    else
+        DisableMenuItem(viewMenu, kWindowPreviewItem);
+    if(!gFocusMode && (html || (canPreview && HTMLPreviewAvailable())))
+        EnableMenuItem(viewMenu, kHTMLPreviewItem);
+    else
+        DisableMenuItem(viewMenu, kHTMLPreviewItem);
+    short family;
+    if(EditorMonospaceFamily(&family))
+        EnableMenuItem(viewMenu, kMonospaceItem);
+    else
+        DisableMenuItem(viewMenu, kMonospaceItem);
     CheckMenuItem(GetMenuHandle(kSpellingMenu), kLiveSpelling, gSettings.liveSpelling);
     if(hasEditor)
         EnableMenuItem(editMenu, kSpellingItem);
@@ -1153,7 +1624,7 @@ static void UpdateMenus(void)
     else
         DisableMenuItem(fileMenu, kOpenRecentItem);
 
-    if(hasEditor && !IsWindowCollapsed(window)) {
+    if((hasEditor || hasPreviewWindow) && !IsWindowCollapsed(window)) {
         EnableMenuItem(gWindowMenu, kZoomItem);
 #if TARGET_API_MAC_CARBON
         EnableMenuItem(gWindowMenu, kMinimizeItem);
@@ -1165,7 +1636,7 @@ static void UpdateMenus(void)
 #endif
     }
 
-    if(hasEditor)
+    if(hasEditor || hasPreviewWindow)
         EnableMenuItem(fileMenu, kCloseItem);
     else
         DisableMenuItem(fileMenu, kCloseItem);
@@ -1299,7 +1770,7 @@ static void ReplaceFound(Boolean all)
 
 static Rect FindBounds(WindowRef window)
 {
-    Rect view = EditorBounds(window);
+    Rect view = DocumentBounds(window);
     short right = view.right - kEditorScrollbarWidth - kPanelInset;
     short left = right - kPanelWidth;
     if(left < view.left - 12)
@@ -1576,12 +2047,36 @@ static Boolean FindKey(const EventRecord *event)
     return true;
 }
 
+static void ApplyTypography(void)
+{
+    GrafPtr port;
+    GetPort(&port);
+    EditorTypography typography = SourceTypography();
+    for(WindowRef window = FirstWindow(); window != NULL; window = GetNextWindow(window)) {
+        Editor *editor = GetDocument(window);
+        if(editor != NULL) {
+            SetPortWindowPort(window);
+            EditorSetTypography(editor, typography);
+        }
+    }
+    for(PreviewView *preview = gPreviews; preview != NULL; preview = preview->next) {
+        if(preview->reader != NULL) {
+            SetPortWindowPort(preview->window);
+            EditorSetTypography(preview->reader, gTypography);
+        }
+    }
+    SetPort(port);
+    UpdateTypographyMenus();
+    UpdateThemeMenu();
+}
+
 static void DoTypographyCommand(short menu, short item)
 {
     EditorTypography typography = gTypography;
     short fontItem = gFontItem;
     if(menu == kFontMenu) {
-        if(item < 1 || item > CountMenuItems(gFontMenu) || item == gFontItem)
+        if(item < 1 || item > CountMenuItems(gFontMenu) ||
+           (item == gFontItem && !gSettings.monospace))
             return;
         Str255 name, resolved;
         GetMenuItemText(gFontMenu, item, name);
@@ -1598,6 +2093,7 @@ static void DoTypographyCommand(short menu, short item)
             return;
         }
         fontItem = item;
+        gSettings.monospace = false;
     } else {
         short size = SizeItem(gTypography.points);
         if(item == kLargerItem)
@@ -1609,19 +2105,9 @@ static void DoTypographyCommand(short menu, short item)
         typography.points = kSizes[item - kFirstSizeItem];
     }
 
-    GrafPtr port;
-    GetPort(&port);
-    for(WindowRef window = FrontWindow(); window != NULL; window = GetNextWindow(window)) {
-        Editor *editor = GetDocument(window);
-        if(editor != NULL) {
-            SetPortWindowPort(window);
-            EditorSetTypography(editor, typography);
-        }
-    }
-    SetPort(port);
     gFontItem = fontItem;
     gTypography = typography;
-    UpdateTypographyMenus();
+    ApplyTypography();
 }
 
 static void DoMenuCommand(long command)
@@ -1746,7 +2232,8 @@ static void DoMenuCommand(long command)
         }
     } else if(menu == kWindowMenu) {
         window = FrontWindow();
-        if(item == kZoomItem && GetDocument(window) != NULL && !IsWindowCollapsed(window)) {
+        Boolean managed = GetDocument(window) != NULL || IsPreviewWindow(window);
+        if(item == kZoomItem && managed && !IsWindowCollapsed(window)) {
 #if TARGET_API_MAC_CARBON
             ZoomDocument(window, inZoomOut);
 #else
@@ -1759,13 +2246,14 @@ static void DoMenuCommand(long command)
             ZoomDocument(window, EqualRect(&current, &standard) ? inZoomIn : inZoomOut);
 #endif
 #if TARGET_API_MAC_CARBON
-        } else if(item == kMinimizeItem && GetDocument(window) != NULL) {
+        } else if(item == kMinimizeItem && managed) {
             CollapseWindow(window, true);
 #endif
         } else if(item >= kFirstDocumentItem) {
             short remaining = item - kFirstDocumentItem;
             for(window = FirstWindow(); window != NULL; window = GetNextWindow(window)) {
-                if(GetDocument(window) != NULL && remaining-- == 0) {
+                if((GetDocument(window) != NULL || (!gFocusMode && IsPreviewWindow(window))) &&
+                   remaining-- == 0) {
                     SelectDocument(window);
                     break;
                 }
@@ -1773,8 +2261,18 @@ static void DoMenuCommand(long command)
         }
     } else if(menu == kFontMenu || menu == kSizeMenu) {
         DoTypographyCommand(menu, item);
-    } else if(menu == kViewMenu && (item == kSidebarItem || item == kFocusItem ||
-                                   item == kOutlineItem)) {
+    } else if(menu == kViewMenu && (item == kSplitPreviewItem || item == kWindowPreviewItem ||
+                                   item == kHTMLPreviewItem)) {
+        TogglePreview(FrontWindow(), item);
+        UpdateMenus();
+    } else if(menu == kViewMenu && item == kMonospaceItem) {
+        short family;
+        if(EditorMonospaceFamily(&family)) {
+            gSettings.monospace = !gSettings.monospace;
+            ApplyTypography();
+        }
+    } else if(menu == kViewMenu && (item == kFocusItem ||
+                                   (!gFocusMode && (item == kSidebarItem || item == kOutlineItem)))) {
         if(item == kSidebarItem)
             gSidebarVisible = !gSidebarVisible;
         else if(item == kFocusItem)
@@ -1782,6 +2280,8 @@ static void DoMenuCommand(long command)
         else
             gSettings.outlineVisible = !gSettings.outlineVisible;
         ApplyViewLayout();
+        if(item == kFocusItem)
+            UpdatePreviewVisibility();
     } else if(menu == kViewMenu && item == kTypewriterItem) {
         gSettings.typewriter = !gSettings.typewriter;
         GrafPtr port;
@@ -1835,6 +2335,17 @@ static void DoMenuCommand(long command)
                 EditorSetTheme(editor, &kThemes[gTheme - 1]);
                 InvalidateWindow(window);
             }
+        }
+        for(PreviewView *preview = gPreviews; preview != NULL; preview = preview->next) {
+            SetPortWindowPort(preview->window);
+            if(preview->html != NULL) {
+                preview->checked = false;
+                if(!gFocusMode)
+                    RefreshPreview(preview);
+            } else {
+                EditorSetTheme(preview->reader, &kThemes[gTheme - 1]);
+            }
+            InvalidateWindow(preview->window);
         }
         SetPort(port);
     }
@@ -2048,9 +2559,67 @@ static Boolean NeedsPaint(const Rect *bounds, RgnHandle region)
     return region == NULL || RectInRgn(bounds, region);
 }
 
+/* The text surface paints its own background in the offscreen buffer. */
+static void EraseMargins(Rect area, Rect view)
+{
+    Rect top = {area.top, area.left, view.top, area.right};
+    Rect left = {view.top, area.left, view.bottom, view.left};
+    Rect right = {view.top, view.right, view.bottom, area.right};
+    Rect bottom = {view.bottom, area.left, area.bottom, area.right};
+    EraseRect(&top);
+    EraseRect(&left);
+    EraseRect(&right);
+    EraseRect(&bottom);
+}
+
+static void DrawPreview(PreviewView *preview, const EditorTheme *theme, RgnHandle region)
+{
+    Boolean split = preview->window == preview->owner;
+    Rect view = PreviewBounds(preview->window, split);
+    Rect canvas = WindowCanvas(preview->window);
+    if(split) {
+        canvas.left = EditorBounds(preview->owner).right;
+        if(!gFocusMode)
+            canvas.bottom -= 23;
+    }
+    if(!NeedsPaint(&canvas, region))
+        return;
+    RGBBackColor(&theme->page);
+    EraseMargins(canvas, view);
+    if(split) {
+        short divider = PreviewDivider(preview->window);
+        RGBForeColor(&theme->divider);
+        PenNormal();
+        MoveTo(divider, view.top - 6);
+        LineTo(divider, view.bottom);
+    }
+    if(!preview->ready) {
+        TextFont(WorkspaceLabelFont());
+        TextSize(10);
+        TextFace(normal);
+        TextMode(srcOr);
+        RGBForeColor(&theme->secondary);
+        EraseRect(&view);
+        Str255 label;
+        ConstStr255Param status = EditorIsMarkdown(GetDocument(preview->owner))
+            ? "\pPreview unavailable" : "\pOpen a Markdown document to preview it";
+        memcpy(label, status, status[0] + 1);
+        TruncString(view.right - view.left - 8, label, smTruncEnd);
+        MoveTo(view.left, view.top + 12);
+        DrawString(label);
+    }
+    if(preview->ready && NeedsPaint(&view, region)) {
+        if(preview->html != NULL)
+            HTMLPreviewDraw(preview->html, region);
+        else
+            EditorDraw(preview->reader, region);
+    }
+}
+
 static void DrawDocument(WindowRef window)
 {
     Editor *editor = GetDocument(window);
+    PreviewView *preview = FindPreview(window);
     SetPortWindowPort(window);
     BeginUpdate(window);
 #if TARGET_API_MAC_CARBON
@@ -2069,19 +2638,13 @@ static void DrawDocument(WindowRef window)
         RGBBackColor(&theme->page);
     if(editor != NULL) {
         Rect view = EditorBounds(window);
-        short contentLeft = gSidebarVisible && !gFocusMode ? kSidebarWidth + 1 : 0;
+        short contentLeft = SidebarShown(window) ? kSidebarWidth + 1 : 0;
         short contentBottom = canvas.bottom - (gFocusMode ? 0 : 23);
-        Rect top = {0, contentLeft, view.top, canvas.right};
-        Rect left = {view.top, contentLeft, view.bottom, view.left};
-        Rect right = {view.top, view.right, view.bottom, canvas.right};
-        Rect bottom = {view.bottom, contentLeft, contentBottom, canvas.right};
-        EraseRect(&top);
-        EraseRect(&left);
-        EraseRect(&right);
-        EraseRect(&bottom);
+        short contentRight = SplitPreview(window) ? view.right : canvas.right;
+        EraseMargins((Rect){canvas.top, contentLeft, contentBottom, contentRight}, view);
 
         if(NeedsPaint(&view, region))
-            EditorDraw(editor);
+            EditorDraw(editor, region);
         Rect sidebar = {0, 0, contentBottom, contentLeft};
         Rect footer = {contentBottom, 0, canvas.bottom, canvas.right};
         Boolean drawSidebar = contentLeft != 0 && NeedsPaint(&sidebar, region);
@@ -2100,9 +2663,12 @@ static void DrawDocument(WindowRef window)
             DrawOutline(editor, outline, theme);
         RGBBackColor(&theme->page);
         RGBForeColor(&theme->divider);
-    } else
+    } else if(preview == NULL)
         EraseRect(&canvas);
-    if(editor != NULL) {
+    if(!gFocusMode && preview != NULL && preview->window == window)
+        DrawPreview(preview, theme, region);
+    if(editor != NULL || preview != NULL) {
+        RGBForeColor(&theme->divider);
         short right = canvas.right, bottom = canvas.bottom;
 #if TARGET_API_MAC_CARBON
         Pattern gray;
@@ -2141,9 +2707,10 @@ static void DrawDocument(WindowRef window)
                 RGBForeColor(&theme->text);
             }
             static const Str63 prompt = "\pType a file name";
+            static const Str63 searching = "\pSearching...";
             static const Str63 noMatches = "\pNo matching files";
             ConstStr255Param name = gQuickOpen.count != 0 ? gQuickOpen.files[i].name :
-                gQuickOpen.query.length == 0 ? prompt : noMatches;
+                gQuickOpen.query.length == 0 ? prompt : gQuickOpen.searching ? searching : noMatches;
             Str255 label;
             memcpy(label, name, name[0] + 1);
 #if !TARGET_API_MAC_CARBON
@@ -2172,8 +2739,20 @@ static void DrawDocument(WindowRef window)
 static void RelayoutDocument(WindowRef window)
 {
     SetPortWindowPort(window);
-    LayoutEditor(window);
-    WorkspaceRefreshSidebar(EditorWorkspace(GetDocument(window)), window);
+    Editor *editor = GetDocument(window);
+    if(editor != NULL) {
+        LayoutEditor(window);
+        WorkspaceRefreshSidebar(EditorWorkspace(editor), window);
+    } else {
+        PreviewView *preview = FindPreview(window);
+        if(preview != NULL) {
+            Rect bounds = PreviewBounds(window, false);
+            if(preview->html != NULL)
+                HTMLPreviewResize(preview->html, &bounds);
+            else
+                EditorResize(preview->reader, &bounds, NULL);
+        }
+    }
     InvalidateWindow(window);
 }
 
@@ -2218,8 +2797,14 @@ static OSStatus ZoomDocument(WindowRef window, short part)
 static void ActivateDocument(WindowRef window, Boolean active)
 {
     Editor *editor = GetDocument(window);
-    if(editor == NULL)
+    if(editor == NULL) {
+        PreviewView *preview = FindPreview(window);
+        if(preview != NULL && preview->html != NULL) {
+            SetPortWindowPort(window);
+            HTMLPreviewActivate(preview->html, active && !gFocusMode);
+        }
         return;
+    }
     SetPortWindowPort(window);
     EditorActivate(editor, active && !(gQuickOpen.visible && gQuickOpen.window == window));
     if(active)
@@ -2244,7 +2829,8 @@ static void HandleMouseDown(EventRecord *event)
             break;
         case inZoomIn:
         case inZoomOut:
-            if(GetDocument(window) != NULL && TrackBox(window, event->where, part))
+            if((GetDocument(window) != NULL || IsPreviewWindow(window)) &&
+               TrackBox(window, event->where, part))
                 ZoomDocument(window, part);
             break;
         case inDrag: {
@@ -2253,11 +2839,12 @@ static void HandleMouseDown(EventRecord *event)
             break;
         }
         case inGrow:
-            if(GetDocument(window) != NULL) {
+            if(GetDocument(window) != NULL || IsPreviewWindow(window)) {
                 if(window != FrontWindow())
                     SelectWindow(window);
                 Rect screen = MainScreenBounds();
-                Rect limits = {330, 400, screen.bottom - screen.top - GetMBarHeight(),
+                Rect limits = {330, IsPreviewWindow(window) ? 260 : 400,
+                               screen.bottom - screen.top - GetMBarHeight(),
                                screen.right - screen.left};
                 unsigned long size = GrowWindow(window, event->where, &limits);
                 if(size != 0)
@@ -2272,6 +2859,13 @@ static void HandleMouseDown(EventRecord *event)
                 SelectWindow(window);
             } else {
                 editor = GetDocument(window);
+                PreviewView *preview = FindPreview(window);
+                if(editor == NULL && preview != NULL && preview->reader != NULL && preview->ready) {
+                    SetPortWindowPort(window);
+                    Point point = event->where;
+                    GlobalToLocal(&point);
+                    EditorPreviewClick(preview->reader, point);
+                }
                 if(editor != NULL) {
                     SetPortWindowPort(window);
                     Point point = event->where;
@@ -2304,7 +2898,7 @@ static void HandleMouseDown(EventRecord *event)
                     }
                     Boolean contextual = (event->modifiers & controlKey) != 0;
                     contextual |= IsShowContextualMenuClick(event);
-                    if(gSidebarVisible && !gFocusMode &&
+                    if(SidebarShown(window) &&
                        WorkspaceClick(editor, window, point, contextual, &file)) {
                         if(file.name[0] != 0)
                             OpenDocument(window, &file);
@@ -2329,7 +2923,16 @@ static void HandleMouseDown(EventRecord *event)
                         }
                         break;
                     }
-                    Rect outline = OutlineBounds(EditorBounds(window));
+                    Rect view = EditorBounds(window);
+                    if(SplitPreview(window) && point.h >= view.right) {
+                        Rect divider = PreviewDividerHitBounds(window);
+                        if(!contextual && PtInRect(point, &divider))
+                            TrackPreviewDivider(window, point, event->when);
+                        else if(preview->ready)
+                            EditorPreviewClick(preview->reader, point);
+                        break;
+                    }
+                    Rect outline = OutlineBounds(view);
                     if(PtInRect(point, &outline)) {
                         ClickOutline(editor, outline, point);
                         break;
@@ -2353,6 +2956,35 @@ static void HandleMouseDown(EventRecord *event)
 }
 
 static Boolean gForeground = true;
+
+static void UpdatePreviewCursor(void)
+{
+    static Boolean resizeCursor;
+    if(!gForeground) {
+        resizeCursor = false;
+        return;
+    }
+    Boolean overDivider = false;
+    WindowRef window = FrontWindow();
+    if(SplitPreview(window) && !IsWindowCollapsed(window) &&
+       !gQuickOpen.visible && gFind.window != window) {
+        GrafPtr saved;
+        GetPort(&saved);
+        SetPortWindowPort(window);
+        Point point;
+        GetMouse(&point);
+        Rect hit = PreviewDividerHitBounds(window);
+        overDivider = PtInRect(point, &hit);
+        SetPort(saved);
+    }
+    if(overDivider && !resizeCursor)
+        resizeCursor = SetThemeCursor(kThemeResizeLeftRightCursor) == noErr;
+    else if(!overDivider && resizeCursor) {
+        InitCursor();
+        resizeCursor = false;
+    }
+}
+
 #if !TARGET_API_MAC_CARBON
 enum { kMaxWheelDevices = 8 };
 static ISpElementReference gWheels[kMaxWheelDevices];
@@ -2384,6 +3016,16 @@ static void StartWheelInput(void)
 
 static void ScrollWheelAt(WindowRef window, Point mouse, short steps)
 {
+    PreviewView *preview = FindPreview(window);
+    if(!gFocusMode && preview != NULL && preview->window == window) {
+        Boolean split = window == preview->owner;
+        Rect bounds = PreviewBounds(window, split);
+        if(PtInRect(mouse, &bounds)) {
+            if(preview->reader != NULL && preview->ready)
+                EditorScrollLines(preview->reader, -steps * 3);
+            return;
+        }
+    }
     Editor *editor = GetDocument(window);
     if(editor == NULL)
         return;
@@ -2407,7 +3049,7 @@ static pascal OSStatus CarbonWheel(EventHandlerCallRef next, EventRef event, voi
     EventMouseWheelAxis axis;
     SInt32 delta;
     WindowRef window = FrontWindow();
-    if(!gForeground || GetDocument(window) == NULL ||
+    if(!gForeground || (GetDocument(window) == NULL && !IsPreviewWindow(window)) ||
        GetEventParameter(event, kEventParamMouseWheelAxis, typeMouseWheelAxis,
                          NULL, sizeof(axis), NULL, &axis) != noErr ||
        axis != kEventMouseWheelAxisY ||
@@ -2505,13 +3147,11 @@ static void HandleKeyDown(EventRecord *event)
             InvalidateWindow(window);
         } else if(input == 8 && gQuickOpen.query.length != 0) {
             gQuickOpen.query.length = FieldPrevious(&gQuickOpen.query, gQuickOpen.query.length);
-            gQuickOpen.selected = 0;
             RefreshQuickOpen();
         } else if(input >= 32 && input != 127 && gQuickOpen.query.length < 63) {
             UniChar ch;
             if(EditorDecodeKey(input, &ch))
                 gQuickOpen.query.text[gQuickOpen.query.length++] = ch;
-            gQuickOpen.selected = 0;
             RefreshQuickOpen();
         }
         return;
@@ -2541,6 +3181,12 @@ static void HandleKeyDown(EventRecord *event)
     if(editor != NULL) {
         SetPortWindowPort(window);
         EditorKey(editor, event);
+    } else {
+        PreviewView *preview = FindPreview(window);
+        if(preview != NULL && preview->reader != NULL && preview->ready) {
+            SetPortWindowPort(window);
+            EditorPreviewKey(preview->reader, (unsigned char)key);
+        }
     }
 }
 
@@ -2569,7 +3215,6 @@ static Boolean InsertUnicodeInput(const UniChar *text, unsigned length, unsigned
         if(length <= 63 - field->length) {
             memcpy(field->text + field->length, text, length * sizeof(*text));
             field->length += length;
-            gQuickOpen.selected = 0;
             RefreshQuickOpen();
         }
     } else {
@@ -2589,7 +3234,7 @@ static pascal OSStatus UnicodeInput(EventHandlerCallRef next, EventRef event, vo
                          NULL, sizeof(key), NULL, &key) == noErr)
         GetEventParameter(key, kEventParamKeyModifiers, typeUInt32, NULL, sizeof(modifiers), NULL, &modifiers);
     if(GetEventParameter(event, kEventParamTextInputSendText, typeUnicodeText, NULL, 0, &size, NULL) != noErr ||
-       size == 0 || size % sizeof(UniChar) != 0 || size > 2 * kTextFileLimit)
+       size == 0 || size % sizeof(UniChar) != 0 || size > 2 * kDocumentTextLimit)
         return eventNotHandledErr;
     UniChar *text = malloc(size);
     if(text == NULL)
@@ -2631,6 +3276,16 @@ static void DispatchEvent(EventRecord *event)
 {
     enum { kSuspendResumeMessage = 1, kResumeFlag = 1 };
     WindowRef window;
+
+    PreviewView *preview = FindPreview(FrontWindow());
+    if(!gFocusMode && preview != NULL && preview->html != NULL && preview->ready) {
+        Boolean content = event->what == mouseDown &&
+                          FindWindow(event->where, &window) == inContent && window == preview->window;
+        Boolean key = (event->what == keyDown || event->what == autoKey) &&
+                      !(event->modifiers & cmdKey);
+        if((content || key) && HTMLPreviewEvent(preview->html, event))
+            return;
+    }
 
     switch(event->what) {
         case mouseDown: HandleMouseDown(event); break;
@@ -2710,6 +3365,7 @@ static pascal OSErr QuitApplication(const AppleEvent *event, AppleEvent *reply, 
 #ifdef LINEWREN_SMOKE_TEST
 
 static char gATSUITiming[256];
+static char gQuickOpenTiming[160];
 
 static const char *SmokeEditorInput(WindowRef window, Editor *editor)
 {
@@ -2847,6 +3503,156 @@ static Boolean SmokeSourceIs(Editor *editor, const char *expected)
     Boolean equal = GetHandleSize(bytes) == length && memcmp(*bytes, expected, length) == 0;
     DisposeHandle(bytes);
     return equal;
+}
+
+static const char *SmokePreview(WindowRef original)
+{
+    WindowRef window = NewDocument(NULL);
+    Editor *editor = GetDocument(window);
+    if(editor == NULL)
+        return "FAIL: create the preview fixture document";
+    const UniChar markdown[] = {'#', ' ', 'T', 'i', 't', 'l', 'e', '\r', '\r', '*', 'B', '*'};
+    EditorInsertText(editor, markdown, sizeof(markdown) / sizeof(*markdown));
+    short family;
+    if(EditorMonospaceFamily(&family)) {
+        long command = ((long)kViewMenu << 16) | kMonospaceItem;
+        DoMenuCommand(command);
+        EditorTypography fixed = {family, gTypography.points, gTypography.lineSpacing, true};
+        short mark;
+        GetItemMark(GetMenu(kViewMenu), kMonospaceItem, &mark);
+        Boolean selected = gSettings.monospace && mark != 0 && EditorTypographyMatches(editor, fixed);
+        DoMenuCommand(command);
+        if(!selected || gSettings.monospace || !EditorTypographyMatches(editor, gTypography) ||
+           !SmokeSourceIs(editor, "# Title\n\n*B*") || !EditorCanUndo(editor))
+            return "FAIL: monospace did not preserve the source and restore its typeface";
+    }
+
+    long splitCommand = ((long)kViewMenu << 16) | kSplitPreviewItem;
+    long windowCommand = ((long)kViewMenu << 16) | kWindowPreviewItem;
+    EventRecord key = {.what = keyDown, .message = '3', .modifiers = cmdKey};
+    Rect wide = EditorBounds(window);
+    DispatchEvent(&key);
+    PreviewView *preview = FindPreview(window);
+    if(preview == NULL || !SplitPreview(window) || !preview->ready ||
+       EditorBounds(window).right >= wide.right || !SmokeSourceIs(preview->reader, "Title\n\nB"))
+        return "FAIL: Command-3 did not display a rendered split preview";
+    DrawDocument(window);
+
+    /* End the fixture's typing group before testing Undo on a single edit. */
+    EventRecord end = {.what = keyDown, .message = 0x04};
+    EditorKey(editor, &end);
+    const UniChar ch = '!';
+    EditorInsertText(editor, &ch, 1);
+    preview->checkedAt = TickCount() - 12;
+    RefreshPreview(preview);
+    if(!SmokeSourceIs(preview->reader, "Title\n\nB!"))
+        return "FAIL: unsaved edits did not reach the live preview";
+    EditorCommand(editor, kUndoItem);
+    preview->checkedAt = TickCount() - 12;
+    RefreshPreview(preview);
+    if(!SmokeSourceIs(preview->reader, "Title\n\nB"))
+        return "FAIL: Undo did not refresh the live preview";
+
+    const UniChar comment[] = {'\r', '\r', '<', '!', '-', '-', ' ', '-', '-', '>'};
+    unsigned rendered = EditorRevision(preview->reader);
+    EditorInsertText(editor, comment, sizeof(comment) / sizeof(*comment));
+    preview->checkedAt = TickCount() - 12;
+    RefreshPreview(preview);
+    if(EditorRevision(preview->reader) != rendered)
+        return "FAIL: an HTML comment caused an unchanged preview to repaint";
+    EditorCommand(editor, kUndoItem);
+
+    Rect startEditor = EditorBounds(window);
+    Rect startPreview = PreviewBounds(window, true);
+    if(abs((startEditor.right - startEditor.left) - (startPreview.right - startPreview.left)) > 2)
+        return "FAIL: the editor and preview panes did not have equal widths";
+    ResizePreviewDivider(window, PreviewDivider(window) - 30);
+    Rect resizedEditor = EditorBounds(window);
+    Rect resizedPreview = PreviewBounds(window, true);
+    if(resizedEditor.right != startEditor.right - 30 || resizedPreview.left != startPreview.left - 30)
+        return "FAIL: resizing the divider did not move both pane edges";
+    DoMenuCommand(splitCommand);
+    DoMenuCommand(splitCommand);
+    preview = FindPreview(window);
+    if(preview == NULL || EditorBounds(window).right != resizedEditor.right)
+        return "FAIL: hiding the preview discarded its split position";
+    long focusCommand = ((long)kViewMenu << 16) | kFocusItem;
+    DoMenuCommand(focusCommand);
+    if(SplitPreview(window) || EditorBounds(window).right != wide.right)
+        return "FAIL: Focus Layout did not hide the split preview";
+    UpdateMenus();
+    EventRecord sidebarKey = {.what = keyDown, .message = '1', .modifiers = cmdKey};
+    EventRecord outlineKey = {.what = keyDown, .message = '2', .modifiers = cmdKey};
+    if(CommandMenuSelection(&sidebarKey) != 0 || CommandMenuSelection(&outlineKey) != 0)
+        return "FAIL: Focus Layout did not disable Sidebar and Outline shortcuts";
+    DoMenuCommand(focusCommand);
+    if(!SplitPreview(window) || EditorBounds(window).right != resizedEditor.right)
+        return "FAIL: leaving Focus Layout did not restore the preview split";
+    UpdateMenus();
+    if(CommandMenuSelection(&sidebarKey) != (((long)kViewMenu << 16) | kSidebarItem) ||
+       CommandMenuSelection(&outlineKey) != (((long)kViewMenu << 16) | kOutlineItem))
+        return "FAIL: leaving Focus Layout did not restore Sidebar and Outline shortcuts";
+    Point divider = {startPreview.top, PreviewDivider(window)};
+    unsigned long clickedAt = TickCount();
+    ClickPreviewDivider(window, divider, clickedAt);
+    if(EditorBounds(window).right != resizedEditor.right)
+        return "FAIL: a single click reset the preview split";
+    ClickPreviewDivider(window, divider, clickedAt + 1);
+    if(EditorBounds(window).right != startEditor.right ||
+       PreviewBounds(window, true).left != startPreview.left)
+        return "FAIL: double-clicking the divider did not restore the equal split";
+
+    DoMenuCommand(windowCommand);
+    preview = FindPreview(window);
+    Rect restored = EditorBounds(window);
+    if(preview == NULL || !IsPreviewWindow(FrontWindow()) || preview->window != FrontWindow() ||
+       GetDocument(preview->window) != NULL || !EqualRect(&wide, &restored))
+        return "FAIL: switching to a separate preview window did not restore the editor width";
+    DrawDocument(preview->window);
+    key.modifiers = 0;
+    key.message = 'q';
+    DispatchEvent(&key);
+    if(!SmokeSourceIs(preview->reader, "Title\n\nB") || !SmokeSourceIs(editor, "# Title\n\n*B*"))
+        return "FAIL: typing in the preview changed the text";
+    SetPortWindowPort(window);
+    static const UniChar geometry[] =
+        u"\r\r- Bullet\r- [ ] Unchecked\r- [x] Checked\r\r> Quote"
+        u"\r\r| Item | Notes | Count |\r| --- | :---: | ---: |"
+        u"\r| A | The second column has a long description that wraps while the other columns stay aligned. | 12 |"
+        u"\r| B | | 3 |";
+    EditorInsertText(editor, geometry, sizeof(geometry) / sizeof(*geometry) - 1);
+    preview->checkedAt = TickCount() - 12;
+    RefreshPreview(preview);
+    DrawDocument(preview->window);
+    if(!EditorPreviewGeometryMatches(preview->reader))
+        return "FAIL: the native preview did not align lists and quotes or lay out the table";
+    DoMenuCommand(focusCommand);
+    if(IsWindowVisible(preview->window))
+        return "FAIL: Focus Layout did not hide the separate preview";
+    DoMenuCommand(focusCommand);
+    if(!IsWindowVisible(preview->window))
+        return "FAIL: leaving Focus Layout did not restore the separate preview";
+    SelectDocument(preview->window);
+    DoMenuCommand(((long)kFileMenu << 16) | kCloseItem);
+    if(FindPreview(window) != NULL || GetDocument(window) != editor)
+        return "FAIL: closing the preview closed or changed its source window";
+
+    SelectDocument(window);
+    DoMenuCommand(splitCommand);
+    DoMenuCommand(windowCommand);
+    if(HTMLPreviewAvailable()) {
+        DoMenuCommand(((long)kViewMenu << 16) | kHTMLPreviewItem);
+        preview = FindPreview(window);
+        if(preview == NULL || preview->html == NULL || !preview->ready ||
+           preview->window != FrontWindow())
+            return "FAIL: Apple's HTML renderer did not load the Markdown preview";
+        DrawDocument(preview->window);
+    }
+    CloseDocument(window);
+    if(gPreviews != NULL)
+        return "FAIL: closing the editor left its preview open";
+    SelectDocument(original);
+    return NULL;
 }
 
 typedef struct {
@@ -3403,6 +4209,8 @@ static void SmokeQuickQuery(const char *query)
         key.message = (unsigned char)*query++;
         DispatchEvent(&key);
     }
+    while(gQuickOpen.searching)
+        AdvanceQuickOpen();
 }
 
 static const char *SmokeQuickOpenPanel(WindowRef window)
@@ -3429,6 +4237,91 @@ static const char *SmokeQuickOpenPanel(WindowRef window)
     if(gQuickOpen.visible)
         return "FAIL: Quick Open palette did not dismiss with Escape";
     return NULL;
+}
+
+static void QuickOpenFixtureName(FSSpec *file, unsigned index)
+{
+    file->name[0] = snprintf((char *)file->name + 1, sizeof(file->name) - 1,
+                             "Search-%04u.txt", index);
+}
+
+static const char *SmokeQuickOpenLarge(WindowRef window)
+{
+    enum { kFixtureFiles = 2048 };
+    FSSpec folder;
+    if(HGetVol(NULL, &folder.vRefNum, &folder.parID) != noErr)
+        return "FAIL: locate the Quick Open fixture folder";
+    folder.name[0] = snprintf((char *)folder.name + 1, sizeof(folder.name) - 1,
+                              "Linewren-search-%08lx", TickCount());
+    FSSpec file = {.vRefNum = folder.vRefNum};
+    if(FSpDirCreate(&folder, smSystemScript, &file.parID) != noErr)
+        return "FAIL: create the Quick Open fixture folder";
+
+    unsigned created = 0;
+    const char *result = "FAIL: populate the Quick Open fixture";
+    for(; created < kFixtureFiles; ++created) {
+        QuickOpenFixtureName(&file, created);
+        if(FSpCreate(&file, 'Lnwr', 'TEXT', smSystemScript) != noErr)
+            goto done;
+    }
+    Workspace *workspace = EditorWorkspace(GetDocument(window));
+    result = "FAIL: attach the large Quick Open fixture";
+    if(WorkspaceAttachFolder(workspace, window, file.vRefNum, file.parID) != noErr)
+        goto done;
+    SmokeQuickQuery("");
+    EventRecord key = {.what = keyDown, .message = 'z'};
+    unsigned long started = TickCount();
+    DispatchEvent(&key);
+    unsigned long keyTicks = TickCount() - started;
+    result = "FAIL: Quick Open completed a large scan inside a keystroke";
+    if(!gQuickOpen.searching || gQuickOpen.count != 0)
+        goto done;
+    unsigned batches = 0;
+    unsigned long longest = keyTicks;
+    while(gQuickOpen.searching && batches++ < kFixtureFiles + 2) {
+        unsigned long before = TickCount();
+        AdvanceQuickOpen();
+        unsigned long elapsed = TickCount() - before;
+        if(elapsed > longest)
+            longest = elapsed;
+    }
+    snprintf(gQuickOpenTiming, sizeof(gQuickOpenTiming),
+             "Quick Open, %u files: no-match key %lu ticks, longest batch %lu ticks, %u background batches",
+             kFixtureFiles, keyTicks, longest, batches);
+    result = "FAIL: Quick Open did not finish reporting no matches";
+    if(gQuickOpen.searching || gQuickOpen.count != 0)
+        goto done;
+
+    key.message = 'z';
+    DispatchEvent(&key);
+    key.message = 8;
+    DispatchEvent(&key);
+    DispatchEvent(&key);
+    for(const char *query = "2047"; *query != '\0'; ++query) {
+        key.message = (unsigned char)*query;
+        DispatchEvent(&key);
+    }
+    for(batches = 0; gQuickOpen.searching && batches < kFixtureFiles + 2; ++batches)
+        AdvanceQuickOpen();
+    QuickOpenFixtureName(&file, kFixtureFiles - 1);
+    result = "FAIL: replacing the query did not find a later match";
+    if(gQuickOpen.searching || gQuickOpen.count != 1 ||
+       !EqualString(gQuickOpen.files[0].name, file.name, true, true))
+        goto done;
+    key.message = 8;
+    DispatchEvent(&key);
+    key.message = 0x1b;
+    DispatchEvent(&key);
+    result = gQuickOpen.visible || gQuickOpen.searching
+        ? "FAIL: Escape did not cancel the catalog scan" : NULL;
+done:
+    DismissQuickOpen();
+    while(created != 0) {
+        QuickOpenFixtureName(&file, --created);
+        FSpDelete(&file);
+    }
+    FSpDelete(&folder);
+    return result;
 }
 
 static const char *SmokeFinderDrop(WindowRef window, const FSSpec *note, const FSSpec *plain)
@@ -3569,7 +4462,7 @@ static const char *SmokeDocumentMenus(WindowRef window)
 }
 
 
-static const char *SmokeTest(WindowRef window)
+static const char *SmokeApplication(WindowRef window)
 {
     Editor *editor = GetDocument(window);
     if(editor == NULL || FrontWindow() != window)
@@ -3652,10 +4545,6 @@ static const char *SmokeTest(WindowRef window)
     result = SmokeOutline(editor, window);
     if(result != NULL)
         return result;
-    WorkspaceSmokeReset(EditorWorkspace(editor));
-    result = EditorSmokeTest(editor, gATSUITiming, sizeof(gATSUITiming));
-    if(strcmp(result, "LINEWREN_ATSUI_SMOKE_OK") != 0)
-        return result;
     result = SmokeTypographyMenus(editor);
     if(result != NULL)
         return result;
@@ -3668,23 +4557,91 @@ static const char *SmokeTest(WindowRef window)
     result = SmokeFind(editor, window);
     if(result != NULL)
         return result;
-    result = SmokeQuickOpenPanel(window);
-    if(result != NULL)
-        return result;
-    window = NewDocument(NULL);
-    editor = GetDocument(window);
-    if(editor == NULL)
-        return "FAIL: could not create the recovery test window";
-    result = WorkspaceSmokeRecovery(editor, window);
-    CloseDocument(window);
-    if(result != NULL)
-        return result;
-    window = NewDocument(NULL);
-    editor = GetDocument(window);
-    if(editor == NULL)
-        return "FAIL: could not create the Markdown workspace";
-    result = WorkspaceSmokeTest(editor, window, SmokeQuickOpen);
-    return strcmp(result, "LINEWREN_WORKSPACE_SMOKE_OK") == 0 ? "LINEWREN_ATSUI_SMOKE_OK" : result;
+    return SmokeQuickOpenPanel(window);
+}
+
+static const char *SmokeEditor(WindowRef window)
+{
+    const char *result = EditorSmokeTest(GetDocument(window), gATSUITiming, sizeof(gATSUITiming));
+    return strcmp(result, "LINEWREN_ATSUI_SMOKE_OK") == 0 ? NULL : result;
+}
+
+static const char *SmokeCursor(WindowRef window)
+{
+    return EditorSmokeCursor(GetDocument(window), window, DrawDocument);
+}
+
+static const char *SmokeRecovery(WindowRef window)
+{
+    return WorkspaceSmokeRecovery(GetDocument(window), window);
+}
+
+static const char *SmokeWorkspace(WindowRef window)
+{
+    const char *result = WorkspaceSmokeTest(GetDocument(window), window, SmokeQuickOpen);
+    return strcmp(result, "LINEWREN_WORKSPACE_SMOKE_OK") == 0 ? NULL : result;
+}
+
+static const char *SmokeTextLimit(WindowRef window)
+{
+    return WorkspaceSmokeTextLimit(GetDocument(window), window);
+}
+
+static int RunSmokeTests(Boolean editorReady)
+{
+    static const struct {
+        const char *name;
+        const char *(*run)(WindowRef);
+    } cases[] = {
+        {"Window, menu, and editing commands", SmokeApplication},
+        {"ATSUI editing and layout", SmokeEditor},
+        {"Large-document caret updates", SmokeCursor},
+        {"Draft recovery", SmokeRecovery},
+        {"Document limits, encoding, and recovery", SmokeTextLimit},
+        {"Quick Open large folder", SmokeQuickOpenLarge},
+        {"Workspace files and Quick Open", SmokeWorkspace},
+        {"Monospace editor and Markdown preview", SmokePreview}
+    };
+    const unsigned count = sizeof(cases) / sizeof(*cases);
+    ClassicTestReport report;
+    if(!ClassicTestBegin(&report, count + 1))
+        return 1;
+    for(unsigned i = 0; i < count; ++i) {
+        const char *result = "FAIL: text engine initialization";
+        char diagnostic[100];
+        if(editorReady) {
+            SettingsDefaults(&gSettings);
+            static const Str63 unavailableFont = "\pUnavailable Linewren Test Font";
+            memcpy(gSettings.font, unavailableFont, sizeof(unavailableFont));
+            gFocusMode = false;
+            gTypography = EditorDefaultTypography();
+            ApplySettings();
+            OSStatus status = noErr;
+            WindowRef window = NewDocument(&status);
+            if(window != NULL && status == noErr) {
+                result = cases[i].run(window);
+            } else {
+                snprintf(diagnostic, sizeof(diagnostic),
+                         "FAIL: create the test document (OSStatus %ld, free heap %ld bytes)",
+                         (long)status, (long)FreeMem());
+                result = diagnostic;
+            }
+            while(FirstWindow() != NULL)
+                CloseDocument(FirstWindow());
+        }
+        ClassicTestResult(&report, result == NULL, cases[i].name, result);
+    }
+    const char *settingsResult = SettingsSmokeSave();
+    ClassicTestResult(&report, settingsResult == NULL, "Preferences replacement and failed saves",
+                      settingsResult);
+    if(gQuickOpenTiming[0] != '\0')
+        fprintf(report.file, "# %s\n", gQuickOpenTiming);
+    char *heap = strchr(gATSUITiming, '\n');
+    if(heap != NULL) {
+        *heap++ = '\0';
+        fprintf(report.file, "# %s\n# %s\n", gATSUITiming, heap);
+    }
+    return ClassicTestEnd(&report);
 }
 #endif
 
@@ -3712,10 +4669,6 @@ static void RestoreDrafts(WindowRef first)
 int main(void)
 {
     EventRecord event;
-#ifdef LINEWREN_SMOKE_TEST
-    const char *smokeResult;
-    OSStatus windowStatus = noErr;
-#endif
 
 #if !TARGET_API_MAC_CARBON
     /* Give ATSUI and large UTF-16 documents the full application heap. */
@@ -3763,12 +4716,7 @@ int main(void)
         EditorShutdown();
         editorReady = false;
     }
-    if(editorReady) {
-        static const Str63 unavailableFont = "\pUnavailable Linewren Test Font";
-        memcpy(gSettings.font, unavailableFont, sizeof(unavailableFont));
-        ApplySettings();
-    }
-    smokeResult = editorReady ? SmokeTest(NewDocument(&windowStatus)) : "FAIL: text engine initialization";
+    int smokeExit = RunSmokeTests(editorReady);
     gRunning = false;
 #else
     if(!EditorInit())
@@ -3803,9 +4751,11 @@ int main(void)
 #endif
 
     while(gRunning) {
-        if(WaitNextEvent(everyEvent, &event, 6, NULL))
+        if(WaitNextEvent(everyEvent, &event, gQuickOpen.searching && gForeground ? 0 : 6, NULL))
             DispatchEvent(&event);
         else {
+            if(gForeground)
+                AdvanceQuickOpen();
             WindowRef window = FrontWindow();
             Editor *editor = GetDocument(window);
             if(editor != NULL) {
@@ -3814,7 +4764,17 @@ int main(void)
                 if(gForeground)
                     WorkspaceCheckExternal(EditorWorkspace(editor), window, false);
             }
+            for(PreviewView *preview = gFocusMode ? NULL : gPreviews;
+                preview != NULL; preview = preview->next) {
+                RefreshPreview(preview);
+                if(preview->reader != NULL && preview->ready) {
+                    SetPortWindowPort(preview->window);
+                    EditorIdle(preview->reader);
+                }
+            }
         }
+        if(gRunning)
+            UpdatePreviewCursor();
 #if !TARGET_API_MAC_CARBON
         if(gRunning)
             PollWheelInput();
@@ -3862,26 +4822,7 @@ int main(void)
 #ifdef LINEWREN_SMOKE_TEST
     if(editorReady)
         EditorShutdown();
-    ClassicTestReport report;
-    if(!ClassicTestBegin(&report, 1))
-        return 1;
-    const char *expected =
-        "LINEWREN_ATSUI_SMOKE_OK";
-    char diagnostic[256];
-    if(windowStatus != noErr) {
-        sprintf(diagnostic, "%s (OSStatus %ld, free heap %ld bytes)",
-                smokeResult, (long)windowStatus, (long)FreeMem());
-    } else {
-        strcpy(diagnostic, smokeResult);
-    }
-    ClassicTestResult(&report, windowStatus == noErr && strcmp(smokeResult, expected) == 0,
-                      "Linewren application smoke suite", diagnostic);
-    char *heap = strchr(gATSUITiming, '\n');
-    if(heap != NULL) {
-        *heap++ = '\0';
-        fprintf(report.file, "# %s\n# %s\n", gATSUITiming, heap);
-    }
-    return ClassicTestEnd(&report);
+    return smokeExit;
 #else
 #if !TARGET_API_MAC_CARBON
     if(gWheelStarted)

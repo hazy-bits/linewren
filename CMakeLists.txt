@@ -29,10 +29,13 @@ set(editor_source src/editor-atsui.c src/document.c src/markdown.c src/markdown-
 set(linewren_resources src/Linewren.r assets/icons/bundle.r assets/icons/classic.r
                        "${CMAKE_CURRENT_BINARY_DIR}/version.r")
 set(app_license "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(md4c_license "${CMAKE_CURRENT_SOURCE_DIR}/vendor/md4c/LICENSE.md")
 set(license_resource "${CMAKE_CURRENT_BINARY_DIR}/license.r")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${app_license}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${app_license}" "${md4c_license}")
 file(READ "${app_license}" license_data HEX)
+file(READ "${md4c_license}" md4c_license_data HEX)
 file(WRITE "${license_resource}" "data 'TEXT' (129, \"MIT License\") { $\"${license_data}\" };\n")
+file(APPEND "${license_resource}" "data 'TEXT' (130, \"MD4C License\") { $\"${md4c_license_data}\" };\n")
 list(APPEND linewren_resources "${license_resource}")
 if(CMAKE_SYSTEM_NAME STREQUAL "RetroCarbon")
     set(LINEWREN_OSX_ICONS tiger CACHE STRING "Icon artwork for the Carbon build")
@@ -77,21 +80,31 @@ add_application(Linewren
 target_compile_definitions(Linewren PRIVATE MD4C_USE_UTF16 LINEWREN_VERSION="${linewren_version}")
 target_compile_features(Linewren PRIVATE c_std_11)
 target_include_directories(Linewren PRIVATE vendor/md4c)
+
+# MD4C's standard HTML renderer consumes UTF-8. Keep the editor parser in UTF-16.
+add_library(linewren-html STATIC src/html-preview.c vendor/md4c/md4c.c
+            vendor/md4c/md4c-html.c vendor/md4c/entity.c)
+target_include_directories(linewren-html PRIVATE vendor/md4c)
+target_compile_features(linewren-html PRIVATE c_std_11)
+target_compile_definitions(linewren-html PRIVATE MD4C_USE_UTF8 md_parse=LinewrenParseUTF8)
+target_compile_options(linewren-html PRIVATE -ffunction-sections)
+target_link_libraries(Linewren PRIVATE linewren-html)
 if(CMAKE_SYSTEM_NAME STREQUAL "RetroCarbon")
     target_sources(Linewren PRIVATE src/carbon-alloc.c src/spelling.c)
     target_compile_definitions(Linewren PRIVATE realloc=LinewrenCarbonRealloc)
+    target_compile_definitions(linewren-html PRIVATE realloc=LinewrenCarbonRealloc)
 else()
     target_sources(Linewren PRIVATE src/classic-spelling.c src/classic-spelling-engine.cpp
         vendor/myspell/affentry.cxx vendor/myspell/affixmgr.cxx vendor/myspell/csutil.cxx
         vendor/myspell/hashmgr.cxx vendor/myspell/myspell.cxx vendor/myspell/suggestmgr.cxx)
     target_include_directories(Linewren PRIVATE vendor/myspell)
-    target_compile_options(Linewren PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>)
+    target_compile_options(Linewren PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
     target_link_libraries(Linewren PRIVATE AppearanceLib NavigationLib InputSprocketLib ATSUnicodeLib
                                         UnicodeConverter TextCommon UnicodeUtilitiesLib FontManager InternetConfigLib DragLib
-                                        ContextualMenu)
+                                        ContextualMenu HTMLRenderingLib WindowsLib)
 endif()
 
-set_target_properties(Linewren PROPERTIES COMPILE_OPTIONS -ffunction-sections)
+target_compile_options(Linewren PRIVATE -ffunction-sections)
 set_target_properties(Linewren PROPERTIES LINK_FLAGS "-Wl,-gc-sections")
 
 if(LINEWREN_SMOKE_TEST)

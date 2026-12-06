@@ -57,7 +57,8 @@ ClassicSpellingLanguage EditorSpellingLanguage(const Editor *editor);
 void EditorSetSpellingLanguage(Editor *editor, ClassicSpellingLanguage language);
 #endif
 void EditorSetLiveSpelling(Editor *editor, Boolean enabled);
-void EditorDraw(Editor *editor);
+/* A NULL update region is a direct draw outside the window update handler. */
+void EditorDraw(Editor *editor, RgnHandle update);
 void EditorResize(Editor *editor, const Rect *view, const Rect *outline);
 void EditorActivate(Editor *editor, Boolean active);
 void EditorClick(Editor *editor, const EventRecord *event);
@@ -109,11 +110,21 @@ typedef struct {
     short family;
     short points;
     signed char lineSpacing; /* Pixel adjustment to the font's line height. */
+    Boolean monospace;
 } EditorTypography;
 
 EditorTypography EditorDefaultTypography(void);
 Boolean EditorFontAvailable(short family);
+Boolean EditorMonospaceFamily(short *family);
 Boolean EditorSetTypography(Editor *editor, EditorTypography typography);
+
+Editor *EditorNewPreview(WindowRef window, const Rect *view);
+Boolean EditorRenderPreview(Editor *preview, const Editor *source, Boolean keepPosition);
+unsigned EditorRevision(const Editor *editor);
+unsigned EditorDocumentVersion(const Editor *editor);
+void EditorPreviewClick(Editor *preview, Point point);
+void EditorPreviewKey(Editor *preview, unsigned char key);
+void EditorHidePreview(Editor *preview);
 
 /* The editor owns text after a successful call. */
 OSStatus EditorTakeText(Editor *editor, Handle text);
@@ -126,8 +137,10 @@ Boolean EditorAllSelected(Editor *editor);
 Boolean EditorIsEmpty(Editor *editor);
 Boolean EditorSelectionAt(Editor *editor, unsigned anchor, unsigned caret);
 unsigned EditorTopOffset(Editor *editor);
+Boolean EditorPreviewGeometryMatches(Editor *editor);
 Boolean EditorTypographyMatches(Editor *editor, EditorTypography typography);
 const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize);
+const char *EditorSmokeCursor(Editor *editor, WindowRef window, void (*drawWindow)(WindowRef));
 #endif
 
 #endif

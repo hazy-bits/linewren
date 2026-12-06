@@ -1,13 +1,15 @@
 #include "settings.h"
 #include "editor.h"
+#include "text-files.h"
 
 #include <Aliases.h>
 #include <Folders.h>
 #include <Memory.h>
 #include <TextUtils.h>
+#include <stdio.h>
 #include <string.h>
 
-enum { kSettingsMagic = 'LnwP', kSettingsVersion = 4 };
+enum { kSettingsMagic = 'LnwP', kSettingsVersion = 5 };
 enum {
     kSidebarFlag = 1, kTypewriterFlag = 2, kCounterShift = 2,
     kOutlineFlag = 16, kLiveSpellingFlag = 32, kFocusShift = 6
@@ -54,8 +56,18 @@ static OSErr ReadExact(short ref, void *bytes, long length)
     return error == noErr && count == length ? noErr : error == noErr ? eofErr : error;
 }
 
+#ifdef LINEWREN_SMOKE_TEST
+static int gSettingsWriteBudget = -1;
+#endif
+
 static OSErr WriteExact(short ref, const void *bytes, long length)
 {
+#ifdef LINEWREN_SMOKE_TEST
+    if(gSettingsWriteBudget == 0)
+        return writErr;
+    if(gSettingsWriteBudget > 0)
+        --gSettingsWriteBudget;
+#endif
     long count = length;
     OSErr error = FSWrite(ref, &count, bytes);
     return error == noErr && count == length ? noErr : error == noErr ? writErr : error;
@@ -183,6 +195,12 @@ static OSErr LoadSettingsFile(const FSSpec *file, AppSettings *settings)
                 error = ReadAliases(ref, count, settings->recent, kRecentFileLimit,
                                     &settings->recentCount);
         }
+        if(error == noErr && header.version >= 5) {
+            unsigned char monospace;
+            error = ReadExact(ref, &monospace, sizeof(monospace));
+            if(error == noErr)
+                settings->monospace = monospace != 0;
+        }
     }
     OSErr closeError = FSClose(ref);
     return error == noErr ? closeError : error;
@@ -196,14 +214,12 @@ OSErr SettingsLoad(AppSettings *settings)
     return error == noErr ? LoadSettingsFile(&file, settings) : error;
 }
 
-static OSErr SaveSettingsFile(const FSSpec *file, const AppSettings *settings)
+static OSErr WriteSettingsData(const FSSpec *file, const AppSettings *settings)
 {
     short ref;
     OSErr error = FSpOpenDF(file, fsWrPerm, &ref);
     if(error != noErr)
         return error;
-    error = SetEOF(ref, 0);
-
     unsigned char viewFlags = (settings->sidebarVisible ? kSidebarFlag : 0) |
                               (settings->typewriter ? kTypewriterFlag : 0) |
                               (settings->outlineVisible ? kOutlineFlag : 0) |
@@ -216,8 +232,7 @@ static OSErr SaveSettingsFile(const FSSpec *file, const AppSettings *settings)
         settings->rootCount
     };
     memcpy(header.font, settings->font, sizeof(header.font));
-    if(error == noErr)
-        error = WriteExact(ref, &header, sizeof(header));
+    error = WriteExact(ref, &header, sizeof(header));
     for(unsigned i = 0; i < settings->rootCount && error == noErr; ++i) {
         AliasHandle alias = NULL;
         error = NewAliasMinimal(&settings->roots[i], &alias);
@@ -228,6 +243,10 @@ static OSErr SaveSettingsFile(const FSSpec *file, const AppSettings *settings)
     }
     if(error == noErr)
         error = WriteRecentFiles(ref, settings);
+    if(error == noErr) {
+        unsigned char monospace = settings->monospace;
+        error = WriteExact(ref, &monospace, sizeof(monospace));
+    }
     OSErr closeError = FSClose(ref);
     if(error == noErr)
         error = closeError;
@@ -236,29 +255,88 @@ static OSErr SaveSettingsFile(const FSSpec *file, const AppSettings *settings)
     return error;
 }
 
+static OSErr SaveSettingsFile(const FSSpec *file, const AppSettings *settings, Boolean replace)
+{
+    FSSpec temporary;
+    OSErr error = CreateTemporarySibling(file, 'pref', &temporary);
+    if(error != noErr)
+        return error;
+
+    error = WriteSettingsData(&temporary, settings);
+    if(error == noErr)
+        error = replace ? FSpExchangeFiles(file, &temporary) : FSpRename(&temporary, file->name);
+    if(error != noErr || replace)
+        FSpDelete(&temporary);
+    return error == noErr ? FlushVol(NULL, file->vRefNum) : error;
+}
+
 OSErr SettingsSave(const AppSettings *settings)
 {
     FSSpec file;
     OSErr error = PreferencesFile(&file);
-    if(error == fnfErr)
-        error = FSpCreate(&file, 'Lnwr', 'pref', smSystemScript);
-    return error == noErr ? SaveSettingsFile(&file, settings) : error;
+    if(error != noErr && error != fnfErr)
+        return error;
+    return SaveSettingsFile(&file, settings, error == noErr);
 }
 
 #ifdef LINEWREN_SMOKE_TEST
+const char *SettingsSmokeSave(void)
+{
+    FSSpec fixture, found;
+    if(HGetVol(NULL, &fixture.vRefNum, &fixture.parID) != noErr)
+        return "FAIL: locate the settings fixture folder";
+    fixture.name[0] = snprintf((char *)fixture.name + 1, sizeof(fixture.name) - 1,
+                               "Linewren-prefs-%08lx", TickCount());
+    if(FSMakeFSSpec(fixture.vRefNum, fixture.parID, fixture.name, &found) != fnfErr)
+        return "FAIL: reserve an unused settings fixture name";
+
+    AppSettings original, next, loaded;
+    SettingsDefaults(&original);
+    next = original;
+    next.monospace = true;
+    next.points = 18;
+
+    gSettingsWriteBudget = 1; /* Fail after writing the header to the temporary file. */
+    OSErr error = SaveSettingsFile(&fixture, &original, false);
+    gSettingsWriteBudget = -1;
+    if(error != writErr ||
+       FSMakeFSSpec(fixture.vRefNum, fixture.parID, fixture.name, &found) != fnfErr)
+        return "FAIL: a failed first settings save published a file";
+
+    const char *result = "FAIL: save initial settings";
+    if(SaveSettingsFile(&fixture, &original, false) == noErr) {
+        gSettingsWriteBudget = 1;
+        error = SaveSettingsFile(&fixture, &next, true);
+        gSettingsWriteBudget = -1;
+        SettingsDefaults(&loaded);
+        result = "FAIL: a failed replacement did not preserve the original settings";
+        if(error == writErr && LoadSettingsFile(&fixture, &loaded) == noErr &&
+           loaded.points == original.points && loaded.monospace == original.monospace) {
+            SettingsDefaults(&loaded);
+            result = "FAIL: load a successful settings replacement";
+            if(SaveSettingsFile(&fixture, &next, true) == noErr &&
+               LoadSettingsFile(&fixture, &loaded) == noErr &&
+               loaded.points == next.points && loaded.monospace == next.monospace)
+                result = NULL;
+        }
+    }
+    FSpDelete(&fixture);
+    return result;
+}
+
 Boolean SettingsSmokeRecent(const AppSettings *settings)
 {
     const FSSpec *recent = &settings->recent[0];
     FSSpec fixture;
-    if(FSMakeFSSpec(recent->vRefNum, recent->parID, "\pLinewren Recent Test", &fixture) != fnfErr ||
-       FSpCreate(&fixture, 'Lnwr', 'pref', smSystemScript) != noErr)
+    if(FSMakeFSSpec(recent->vRefNum, recent->parID, "\pLinewren Recent Test", &fixture) != fnfErr)
         return false;
     AppSettings loaded;
     SettingsDefaults(&loaded);
-    Boolean matches = SaveSettingsFile(&fixture, settings) == noErr &&
+    Boolean matches = SaveSettingsFile(&fixture, settings, false) == noErr &&
                       LoadSettingsFile(&fixture, &loaded) == noErr &&
                       loaded.recentCount == settings->recentCount &&
-                      loaded.focusMode == settings->focusMode;
+                      loaded.focusMode == settings->focusMode &&
+                      loaded.monospace == settings->monospace;
     for(unsigned i = 0; matches && i < loaded.recentCount; ++i) {
         matches = loaded.recent[i].parID == settings->recent[i].parID &&
                   EqualString(loaded.recent[i].name, settings->recent[i].name, true, true);

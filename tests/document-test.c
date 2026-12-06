@@ -102,6 +102,75 @@ static void CheckSpellingText(void)
     assert(memcmp(prose, expected, sizeof(prose)) == 0);
 }
 
+static void CheckMarkdownPreview(void)
+{
+    static const uint16_t source[] =
+        u"# Title\r\rA **bold** [link](https://example.org) &amp; &#x1F642;"
+        u"\rwraps  \rhere.\r\r7. First\r8. Next\r\r- [x] Done\r- [ ] Next\r- Plain"
+        u"\r\r```c\r\t# code\r```\r\r"
+        u"| Name | Value |\r| --- | ---: |\r| a | b |\r\r"
+        u"![Caption](https://example.org/img) <b>text</b>"
+        u"\r\r<script>ignored()</script>";
+    static const uint16_t expected[] =
+        u"Title\r\rA bold link & \U0001f642 wraps\rhere.\r\r"
+        u"7.\u00a0First\r8.\u00a0Next\r\r\u00a0Done\r\u00a0Next\r\u00a0Plain\r\r"
+        u"    # code\r\r\u2502 Name \u2502 Value\r\u2502 a \u2502 b\r\rCaption text";
+    MarkdownPreview preview;
+    unsigned length = sizeof(source) / sizeof(*source) - 1;
+    assert(MarkdownRender(source, length, 1024, &preview));
+    assert(preview.length == sizeof(expected) / sizeof(*expected) - 1);
+    assert(memcmp(preview.text, expected, preview.length * sizeof(*preview.text)) == 0);
+    assert(preview.styles[0] == (1 | kMarkdownBold));
+    assert(preview.styles[9] == kMarkdownBold);
+    assert(preview.styles[14] == kMarkdownLink);
+    unsigned bullets = 0, tasks = 0, tableCells = 0;
+    for(unsigned i = 0; i < preview.length; ++i) {
+        if(preview.text[i] == '#')
+            assert(preview.styles[i] == kMarkdownCode);
+        if((preview.styles[i] & kPreviewTableCell) == kPreviewTableCell) {
+            assert(preview.text[i] == 0x2502);
+            assert((preview.styles[i] & kMarkdownHeadingMask) ==
+                   (tableCells % 2 ? kPreviewAlignRight : kPreviewAlignLeft));
+            assert((preview.styles[i] & kMarkdownBold) == (tableCells < 2 ? kMarkdownBold : 0));
+            ++tableCells;
+        }
+        if((preview.styles[i] & (kMarkdownList | kMarkdownMarker)) != kMarkdownList)
+            continue;
+        assert(i + 1 < preview.length && preview.text[i] == 0x00a0);
+        assert(preview.text[i + 1] != 0x00a0 && (preview.styles[i + 1] >> kPreviewIndentShift) == 1);
+        if(preview.styles[i] & kMarkdownTask) {
+            assert((preview.styles[i] & kMarkdownTaskChecked) ==
+                   (tasks == 0 ? kMarkdownTaskChecked : 0));
+            ++tasks;
+        } else {
+            ++bullets;
+        }
+    }
+    assert(bullets == 1 && tasks == 2 && tableCells == 4);
+    free(preview.text);
+    free(preview.styles);
+    assert(!MarkdownRender(source, length, 16, &preview));
+    assert(preview.length == 0 && preview.text == NULL && preview.styles == NULL);
+    assert(MarkdownRender(NULL, 0, 0, &preview) && preview.length == 0);
+
+    static const uint16_t quoted[] = u"> Quoted  \r> Again\r\rNormal";
+    static const uint16_t quoteText[] = u"Quoted\rAgain\r\rNormal";
+    assert(MarkdownRender(quoted, sizeof(quoted) / sizeof(*quoted) - 1, 1024, &preview));
+    assert(preview.length == sizeof(quoteText) / sizeof(*quoteText) - 1);
+    assert(memcmp(preview.text, quoteText, preview.length * sizeof(*preview.text)) == 0);
+    assert(preview.styles[0] == ((1 << kPreviewIndentShift) | kMarkdownItalic | kPreviewQuote));
+    assert(preview.styles[7] == preview.styles[0]);
+    assert(preview.styles[14] == 0);
+    free(preview.text);
+    free(preview.styles);
+
+    static const uint16_t lastTask[] = u"- [x] Last";
+    assert(MarkdownRender(lastTask, sizeof(lastTask) / sizeof(*lastTask) - 1, 1024, &preview));
+    assert(preview.length == 5 && preview.text[4] == 't');
+    free(preview.text);
+    free(preview.styles);
+}
+
 static void CheckClassicSpellingWords(void)
 {
     static const uint16_t text[] = u"‘Don’t’ café abc123 a_b русский alpha—beta 2026";
@@ -132,6 +201,7 @@ int main(void)
     CheckDocumentSearch();
     CheckOutline();
     CheckSpellingText();
+    CheckMarkdownPreview();
     CheckClassicSpellingWords();
     assert(Kind("note.md", 0) == kDocumentMarkdown);
     assert(Kind("NOTE.MARKDOWN", 0) == kDocumentMarkdown);

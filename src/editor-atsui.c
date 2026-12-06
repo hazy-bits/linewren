@@ -35,9 +35,11 @@
 
 enum {
     kDefaultLineSpacing = -2, kCaretDescent = 2, kScrollbarMax = 1000,
-    kLayoutSpan = 1024, kMaxSplits = 2 * kTextFileLimit / kLayoutSpan,
+    kLayoutSpan = 1024, kMaxSplits = 2 * kDocumentTextLimit / kLayoutSpan,
     kStyleDelay = 8, kUndoLimit = 12, kUndoBytes = 256 * 1024, kScrollbarGutter = 6,
-    kIdleWrapBudget = 4, kVisibleRowLimit = 128
+    kIdleWrapBudget = 4, kVisibleRowLimit = 128,
+    kPreviewIndent = 18, kPreviewMarkerGap = 6,
+    kTablePadding = 4, kTableRowPadding = 2, kMinTableColumn = 16
 };
 
 typedef struct {
@@ -47,6 +49,21 @@ typedef struct {
 
 typedef struct {
     ATSUTextLayout layout;
+    unsigned start, lines, align;
+    uint16_t *breaks;
+} TableCell;
+
+typedef struct {
+    unsigned columns;
+    short width;
+    Boolean header, last;
+    uint16_t *breaks;
+    TableCell cells[];
+} TableRow;
+
+typedef struct {
+    ATSUTextLayout layout;
+    TableRow *table;
     unsigned start, length, count, heading;
     uint16_t breaks[kLayoutSpan];
 } LayoutSpan;
@@ -84,7 +101,8 @@ struct Editor {
     Workspace *workspace;
     WindowRef window;
     Handle source;
-    unsigned length, utf8Length, styleCapacity;
+    unsigned length, styleCapacity;
+    unsigned revision, documentVersion;
     uint16_t *styles;
     unsigned anchor, caret;
     Boolean trailing, active, markdown, stylePending, typewriter, trackingSelection;
@@ -105,6 +123,7 @@ struct Editor {
     unsigned long typedAt;
     ATSUStyle runs[kMarkdownDisplayMask + 1];
     ATSUStyle dimRuns[kMarkdownDisplayMask + 1];
+    ATSUStyle previewMarker;
     const EditorTheme *theme;
     EditorTypography typography;
     ATSUFontID font;
@@ -113,7 +132,7 @@ struct Editor {
     Rect outline;
     MarkdownHeading *headings;
     unsigned headingCount, outlineFirst;
-    RgnHandle clip, highlight;
+    RgnHandle clip, highlight, tableClip;
     GWorldPtr buffer;
     ControlRef scrollbar;
     Position top, lastPage;
@@ -155,6 +174,8 @@ static unsigned gCapturedWebLength;
 
 static short gDefaultFamily;
 static ATSUFontID gDefaultFont;
+static short gMonospaceFamily;
+static ATSUFontID gMonospaceFont;
 static TextToUnicodeInfo gFromRoman;
 #if !TARGET_API_MAC_CARBON
 static TextToUnicodeInfo gFromCyrillic;
@@ -175,6 +196,14 @@ Boolean EditorInit(void)
     if(family == 0)
         GetFNum("\pGeneva", &family);
     gDefaultFamily = family;
+    static const ConstStr255Param monospaceFonts[] = {"\pMonaco", "\pCourier", "\pCourier New"};
+    for(unsigned i = 0; i < sizeof(monospaceFonts) / sizeof(*monospaceFonts); ++i) {
+        GetFNum(monospaceFonts[i], &family);
+        if(family != 0 && ATSUFONDtoFontID(family, normal, &gMonospaceFont) == noErr) {
+            gMonospaceFamily = family;
+            break;
+        }
+    }
     if(ATSUFONDtoFontID(gDefaultFamily, normal, &gDefaultFont) == noErr &&
        CreateTextToUnicodeInfoByEncoding(kTextEncodingMacRoman, &gFromRoman) == noErr &&
        CreateUnicodeToTextInfoByEncoding(kTextEncodingMacRoman, &gToRoman) == noErr)
@@ -202,6 +231,16 @@ static void DisposeLayout(LayoutSpan *paragraph)
 {
     if(paragraph->layout != NULL)
         ATSUDisposeTextLayout(paragraph->layout);
+    if(paragraph->table != NULL) {
+        TableRow *table = paragraph->table;
+        for(unsigned i = 0; i < table->columns; ++i) {
+            if(table->cells[i].layout != NULL)
+                ATSUDisposeTextLayout(table->cells[i].layout);
+        }
+        free(table->breaks);
+        free(table);
+        paragraph->table = NULL;
+    }
     paragraph->layout = NULL;
     paragraph->start = (unsigned)-1;
     paragraph->count = 0;
@@ -210,6 +249,10 @@ static void DisposeLayout(LayoutSpan *paragraph)
 static void DropStyles(Editor *editor)
 {
     DisposeLayout(&editor->paragraph);
+    if(editor->previewMarker != NULL) {
+        ATSUDisposeStyle(editor->previewMarker);
+        editor->previewMarker = NULL;
+    }
     for(unsigned i = 0; i <= kMarkdownDisplayMask; ++i) {
         if(editor->runs[i] != NULL) {
             ATSUDisposeStyle(editor->runs[i]);
@@ -263,7 +306,13 @@ static const UniChar *Source(const Editor *editor)
 
 EditorTypography EditorDefaultTypography(void)
 {
-    return (EditorTypography){gDefaultFamily, kBodyPoints, kDefaultLineSpacing};
+    return (EditorTypography){gDefaultFamily, kBodyPoints, kDefaultLineSpacing, false};
+}
+
+Boolean EditorMonospaceFamily(short *family)
+{
+    *family = gMonospaceFamily;
+    return *family != 0;
 }
 
 Boolean EditorFontAvailable(short family)
@@ -284,9 +333,10 @@ static void MeasureTypography(Editor *editor)
     Style face = port->txFace;
 #endif
     TextFont(editor->typography.family);
-    TextFace(bold | italic);
+    TextFace(editor->typography.monospace ? normal : bold | italic);
     for(unsigned heading = 0; heading < 7; ++heading) {
-        short points = MarkdownPointSize(heading, editor->typography.points);
+        short points = MarkdownPointSize(editor->typography.monospace ? 0 : heading,
+                                         editor->typography.points);
         TextSize(points);
         FontInfo fontInfo;
         GetFontInfo(&fontInfo);
@@ -323,7 +373,7 @@ static Rect TextBounds(const Editor *editor)
     return text;
 }
 
-Editor *EditorNew(WindowRef window, const Rect *view, OSStatus *status)
+static Editor *NewEditor(WindowRef window, const Rect *view, OSStatus *status, Boolean preview)
 {
     Editor *editor = (Editor *)NewPtrClear(sizeof(Editor));
     if(editor == NULL) {
@@ -332,18 +382,19 @@ Editor *EditorNew(WindowRef window, const Rect *view, OSStatus *status)
     }
     editor->window = window;
     editor->view = *view;
-    editor->markdown = true;
+    editor->markdown = !preview;
     editor->typography = EditorDefaultTypography();
     editor->font = gDefaultFont;
     MeasureTypography(editor);
     editor->paragraph.start = (unsigned)-1;
-    editor->workspace = WorkspaceNew();
+    if(!preview)
+        editor->workspace = WorkspaceNew();
     editor->clip = NewRgn();
     editor->highlight = NewRgn();
     Rect bounds = ScrollbarBounds(view);
     editor->scrollbar = NewControl(window, &bounds, "\p", false, 0, 0,
                                    kScrollbarMax, scrollBarProc, 0);
-    if(editor->workspace == NULL || editor->clip == NULL ||
+    if((!preview && editor->workspace == NULL) || editor->clip == NULL ||
        editor->highlight == NULL || editor->scrollbar == NULL) {
         EditorDelete(editor);
         *status = memFullErr;
@@ -351,6 +402,17 @@ Editor *EditorNew(WindowRef window, const Rect *view, OSStatus *status)
     }
     *status = noErr;
     return editor;
+}
+
+Editor *EditorNew(WindowRef window, const Rect *view, OSStatus *status)
+{
+    return NewEditor(window, view, status, false);
+}
+
+Editor *EditorNewPreview(WindowRef window, const Rect *view)
+{
+    OSStatus status;
+    return NewEditor(window, view, &status, true);
 }
 
 static void ClearSpelling(Editor *editor)
@@ -389,6 +451,8 @@ void EditorDelete(Editor *editor)
         DisposeRgn(editor->clip);
     if(editor->highlight != NULL)
         DisposeRgn(editor->highlight);
+    if(editor->tableClip != NULL)
+        DisposeRgn(editor->tableClip);
     if(editor->buffer != NULL)
         DisposeGWorld(editor->buffer);
     if(editor->workspace != NULL)
@@ -407,23 +471,17 @@ void EditorSetTheme(Editor *editor, const EditorTheme *theme)
     editor->layoutError = noErr;
 }
 
-/* Return a value beyond the file limit for malformed UTF-16. */
-static unsigned UTF8Length(const UniChar *source, unsigned length)
+static Boolean ValidText(const UniChar *source, unsigned length)
 {
-    unsigned bytes = 0;
     for(unsigned i = 0; i < length; ++i) {
         UniChar ch = source[i];
-        if(ch >= 0xd800 && ch <= 0xdbff && i + 1 < length &&
-           (source[i + 1] & 0xfc00) == 0xdc00) {
-            ++i;
-            bytes += 4;
-        } else if(ch == 0 || (ch & 0xf800) == 0xd800) {
-            return kTextFileLimit + 1;
-        } else {
-            bytes += ch < 0x80 ? 1 : ch < 0x800 ? 2 : 3;
-        }
+        if((ch & 0xfc00) == 0xd800) {
+            if(++i == length || (source[i] & 0xfc00) != 0xdc00)
+                return false;
+        } else if(ch == 0 || (ch & 0xfc00) == 0xdc00)
+            return false;
     }
-    return bytes;
+    return true;
 }
 
 OSStatus EditorEncodeText(Editor *editor, Handle *bytes)
@@ -463,18 +521,9 @@ static void ReplaceOutline(Editor *editor, MarkdownHeading *headings, unsigned c
         InvalidateRect(&editor->outline);
 }
 
-OSStatus EditorTakeDocument(Editor *editor, Handle text, Boolean markdown)
+static void ReplaceDocument(Editor *editor, Handle text, unsigned length, Boolean markdown,
+                            uint16_t *styles, MarkdownHeading *headings, unsigned count)
 {
-    HLock(text);
-    unsigned length = GetHandleSize(text) / sizeof(UniChar);
-    MarkdownHeading *headings;
-    unsigned count;
-    uint16_t *styles = DocumentStyles(editor, (const UniChar *)*text, length, markdown,
-                                      &headings, &count);
-    if(length != 0 && styles == NULL) {
-        HUnlock(text);
-        return memFullErr;
-    }
     ClearSpelling(editor);
     ClearIgnoredWords(editor);
     DisposeLayout(&editor->paragraph);
@@ -491,7 +540,8 @@ OSStatus EditorTakeDocument(Editor *editor, Handle text, Boolean markdown)
     editor->outlineFirst = 0;
     editor->styleCapacity = length;
     editor->length = length;
-    editor->utf8Length = UTF8Length(Source(editor), length);
+    ++editor->revision;
+    ++editor->documentVersion;
     editor->anchor = editor->caret = 0;
     editor->clickCount = 0;
     editor->trailing = false;
@@ -505,6 +555,26 @@ OSStatus EditorTakeDocument(Editor *editor, Handle text, Boolean markdown)
     editor->caretOnlyPending = false;
     ForgetCaretGeometry(editor);
     InvalidateRect(&editor->view);
+}
+
+OSStatus EditorTakeDocument(Editor *editor, Handle text, Boolean markdown)
+{
+    Size bytes = GetHandleSize(text);
+    unsigned length = bytes / sizeof(UniChar);
+    if(length > kDocumentTextLimit)
+        return kTextTooLargeErr;
+    if(bytes % sizeof(UniChar) != 0 || !ValidText((const UniChar *)*text, length))
+        return kTextMalformedInputErr;
+    HLock(text);
+    MarkdownHeading *headings;
+    unsigned count;
+    uint16_t *styles = DocumentStyles(editor, (const UniChar *)*text, length, markdown,
+                                      &headings, &count);
+    if(length != 0 && styles == NULL) {
+        HUnlock(text);
+        return memFullErr;
+    }
+    ReplaceDocument(editor, text, length, markdown, styles, headings, count);
     return noErr;
 }
 
@@ -518,6 +588,8 @@ void EditorSetMarkdown(Editor *editor, Boolean markdown)
     if(editor->markdown == markdown)
         return;
     editor->markdown = markdown;
+    ++editor->revision;
+    ++editor->documentVersion;
     editor->stylePending = true;
     editor->styleAt = 0;
     RefreshStyles(editor, true);
@@ -543,6 +615,8 @@ size_t EditorCharacterCount(Editor *editor)
 }
 
 Boolean EditorIsMarkdown(Editor *editor) { return editor->markdown; }
+unsigned EditorRevision(const Editor *editor) { return editor->revision; }
+unsigned EditorDocumentVersion(const Editor *editor) { return editor->documentVersion; }
 
 static OSStatus GetStyle(Editor *editor, unsigned flags, Boolean dimmed, ATSUStyle *out)
 {
@@ -553,6 +627,13 @@ static OSStatus GetStyle(Editor *editor, unsigned flags, Boolean dimmed, ATSUSty
             return status;
 
         MarkdownPresentation display = MarkdownDisplay(flags, editor->theme, editor->typography.points);
+        ATSUFontID font = editor->font;
+        if(editor->typography.monospace) {
+            display.face &= underline;
+            display.points = editor->typography.points;
+        } else if(editor->workspace == NULL && (flags & kMarkdownCode) && gMonospaceFamily != 0) {
+            font = gMonospaceFont;
+        }
         if(dimmed) {
             display.color = (RGBColor){
                 (3u * display.color.red + 2u * editor->theme->page.red) / 5,
@@ -568,10 +649,10 @@ static OSStatus GetStyle(Editor *editor, unsigned flags, Boolean dimmed, ATSUSty
         ATSUAttributeTag tags[] = {kATSUFontTag, kATSUSizeTag, kATSUColorTag,
                                    kATSUQDBoldfaceTag, kATSUQDItalicTag,
                                    kATSUQDUnderlineTag, kATSUQDCondensedTag};
-        ByteCount sizes[] = {sizeof(editor->font), sizeof(size), sizeof(display.color),
+        ByteCount sizes[] = {sizeof(font), sizeof(size), sizeof(display.color),
                              sizeof(isBold), sizeof(isItalic), sizeof(isUnderline),
                              sizeof(isCondensed)};
-        ATSUAttributeValuePtr values[] = {&editor->font, &size, &display.color, &isBold, &isItalic,
+        ATSUAttributeValuePtr values[] = {&font, &size, &display.color, &isBold, &isItalic,
                                            &isUnderline, &isCondensed};
         status = ATSUSetAttributes(*style, sizeof(tags) / sizeof(tags[0]), tags, sizes, values);
         if(status != noErr) {
@@ -584,34 +665,73 @@ static OSStatus GetStyle(Editor *editor, unsigned flags, Boolean dimmed, ATSUSty
     return noErr;
 }
 
-static OSStatus MakeLayout(Editor *editor, LayoutSpan *paragraph)
+static Boolean IsPreviewMarker(unsigned flags)
 {
-    UniCharCount length = paragraph->length;
-    const UniChar *source = Source(editor) + paragraph->start;
-    const uint16_t *styles = editor->styles + paragraph->start;
+    return (flags & (kMarkdownList | kMarkdownMarker)) == kMarkdownList;
+}
+
+static Boolean IsPreviewTableCell(unsigned flags)
+{
+    return (flags & kPreviewTableCell) == kPreviewTableCell;
+}
+
+static OSStatus LayoutRunStyle(Editor *editor, unsigned flags, ATSUStyle *style)
+{
+    if(IsPreviewTableCell(flags))
+        flags = kMarkdownMarker;
+    OSStatus status = GetStyle(editor, flags & kMarkdownDisplayMask, false, style);
+    if(status != noErr || !IsPreviewMarker(flags))
+        return status;
+    if(editor->previewMarker == NULL) {
+        ATSUStyle marker;
+        status = ATSUCreateAndCopyStyle(*style, &marker);
+        if(status != noErr)
+            return status;
+        ATSUAttributeTag tag = kATSUImposeWidthTag;
+        ATSUTextMeasurement width = (Fixed)kPreviewIndent << 16;
+        ByteCount size = sizeof(width);
+        ATSUAttributeValuePtr value = &width;
+        status = ATSUSetAttributes(marker, 1, &tag, &size, &value);
+        if(status != noErr) {
+            ATSUDisposeStyle(marker);
+            return status;
+        }
+        editor->previewMarker = marker;
+    }
+    *style = editor->previewMarker;
+    return noErr;
+}
+
+static OSStatus MakeLayout(Editor *editor, unsigned startOffset, UniCharCount length,
+                           ATSUTextLayout *layout)
+{
+    const UniChar *source = Source(editor) + startOffset;
+    const uint16_t *styles = editor->styles + startOffset;
+    unsigned mask = kMarkdownDisplayMask;
+    if(editor->workspace == NULL)
+        mask |= kMarkdownList | kMarkdownTaskChecked;
     ATSUStyle style;
-    OSStatus status = GetStyle(editor, styles[0] & kMarkdownDisplayMask, false, &style);
+    OSStatus status = LayoutRunStyle(editor, styles[0] & mask, &style);
     if(status != noErr)
         return status;
-    status = ATSUCreateTextLayoutWithTextPtr(source, 0, length, length, 1, &length,
-                                            &style, &paragraph->layout);
+    status = ATSUCreateTextLayoutWithTextPtr(source, 0, length, length, 1, &length, &style, layout);
     if(status != noErr)
         return status;
     ATSUAttributeTag tag = kATSULineLayoutOptionsTag;
     ATSLineLayoutOptions options = kATSLineFractDisable;
     ByteCount size = sizeof(options);
     ATSUAttributeValuePtr value = &options;
-    status = ATSUSetLayoutControls(paragraph->layout, 1, &tag, &size, &value);
+    status = ATSUSetLayoutControls(*layout, 1, &tag, &size, &value);
     if(status == noErr)
-        status = ATSUSetTransientFontMatching(paragraph->layout, true);
+        status = ATSUSetTransientFontMatching(*layout, true);
     for(unsigned start = 0, end; status == noErr && start < length; start = end) {
-        unsigned flags = styles[start] & kMarkdownDisplayMask;
-        for(end = start + 1; end < length && (styles[end] & kMarkdownDisplayMask) == flags; ++end)
+        unsigned flags = styles[start] & mask;
+        for(end = start + 1; end < length && (styles[end] & mask) == flags; ++end)
             ;
         if(start != 0) {
-            status = GetStyle(editor, flags, false, &style);
+            status = LayoutRunStyle(editor, flags, &style);
             if(status == noErr)
-                status = ATSUSetRunStyle(paragraph->layout, style, start, end - start);
+                status = ATSUSetRunStyle(*layout, style, start, end - start);
         }
     }
     return status;
@@ -641,13 +761,25 @@ static OSStatus StyleLayoutRow(Editor *editor, LayoutSpan *paragraph, unsigned l
     return noErr;
 }
 
+static short PreviewRowInset(const Editor *editor, const LayoutSpan *paragraph, unsigned offset)
+{
+    if(editor->workspace != NULL || offset >= paragraph->length)
+        return 0;
+    unsigned style = editor->styles[paragraph->start + offset];
+    unsigned levels = (style & kPreviewIndentMask) >> kPreviewIndentShift;
+    if(levels != 0 && (style & kMarkdownList))
+        --levels;
+    return levels * kPreviewIndent;
+}
+
 static OSStatus Wrap(Editor *editor, LayoutSpan *paragraph)
 {
-    OSStatus status = MakeLayout(editor, paragraph);
+    OSStatus status = MakeLayout(editor, paragraph->start, paragraph->length, &paragraph->layout);
     Rect text = TextBounds(editor);
-    Fixed width = (Fixed)(text.right - text.left - 8) << 16;
     for(UniCharArrayOffset offset = 0; status == noErr && offset < paragraph->length;) {
         UniCharArrayOffset next = paragraph->length;
+        short available = text.right - text.left - 8 - PreviewRowInset(editor, paragraph, offset);
+        Fixed width = (Fixed)(available > 0 ? available : 1) << 16;
         status = ATSUBreakLine(paragraph->layout, offset, width, true, &next);
         if(status == kATSULineBreakInWord)
             status = noErr;
@@ -658,6 +790,91 @@ static OSStatus Wrap(Editor *editor, LayoutSpan *paragraph)
         offset = next;
     }
     return status;
+}
+
+static short TableColumnEdge(const TableRow *table, unsigned column)
+{
+    return (long)table->width * column / table->columns;
+}
+
+static OSStatus WrapTableCell(Editor *editor, LayoutSpan *paragraph, TableRow *table,
+                              unsigned column, unsigned length)
+{
+    TableCell *cell = &table->cells[column];
+    if(length == 0)
+        return noErr;
+    OSStatus status = MakeLayout(editor, paragraph->start + cell->start, length, &cell->layout);
+    short width = TableColumnEdge(table, column + 1) - TableColumnEdge(table, column);
+    Fixed wrapWidth = (Fixed)(width - 2 * kTablePadding) << 16;
+    for(UniCharArrayOffset offset = 0; status == noErr && offset < length;) {
+        UniCharArrayOffset next = length;
+        status = ATSUBreakLine(cell->layout, offset, wrapWidth, true, &next);
+        if(status == kATSULineBreakInWord)
+            status = noErr;
+        if(status == noErr && (next <= offset || next > length))
+            status = paramErr;
+        if(status == noErr)
+            cell->breaks[cell->lines++] = next;
+        offset = next;
+    }
+    if(status == noErr && cell->lines > paragraph->count) {
+        paragraph->count = cell->lines;
+        for(unsigned i = 0; i + 1 < cell->lines; ++i)
+            paragraph->breaks[i] = cell->start + cell->breaks[i];
+    }
+    return status;
+}
+
+static OSStatus LayoutPreviewTable(Editor *editor, LayoutSpan *paragraph)
+{
+    if(editor->workspace != NULL || !IsPreviewTableCell(editor->styles[paragraph->start]))
+        return noErr;
+    unsigned start = paragraph->start, end = start + paragraph->length;
+    const UniChar *text = Source(editor);
+    /* A row split by the long-paragraph checkpoint remains readable as text. */
+    if((start != 0 && text[start - 1] != '\r') || (end != editor->length && text[end] != '\r'))
+        return noErr;
+    unsigned columns = 0;
+    const uint16_t *styles = editor->styles + start;
+    for(unsigned i = 0; i < paragraph->length; ++i)
+        columns += IsPreviewTableCell(styles[i]);
+    Rect bounds = TextBounds(editor);
+    short width = bounds.right - bounds.left - PreviewRowInset(editor, paragraph, 0) - 1;
+    if(width < kMinTableColumn || columns > (unsigned)(width / kMinTableColumn))
+        return noErr;
+
+    TableRow *table = calloc(1, sizeof(*table) + columns * sizeof(*table->cells));
+    if(table == NULL)
+        return memFullErr;
+    paragraph->table = table;
+    table->columns = columns;
+    table->width = width;
+    table->header = (styles[0] & kMarkdownBold) != 0;
+    table->last = end + 1 >= editor->length || !IsPreviewTableCell(editor->styles[end + 1]);
+    table->breaks = malloc(paragraph->length * sizeof(*table->breaks));
+    if(table->breaks == NULL)
+        return memFullErr;
+
+    paragraph->count = 1;
+    unsigned boundary = 0;
+    for(unsigned column = 0; column < columns; ++column) {
+        TableCell *cell = &table->cells[column];
+        cell->align = styles[boundary] & kMarkdownHeadingMask;
+        cell->start = boundary + 2; /* The separator and its fallback padding. */
+        cell->breaks = table->breaks + cell->start;
+        for(boundary = cell->start; boundary < paragraph->length; ++boundary) {
+            if(IsPreviewTableCell(styles[boundary]))
+                break;
+        }
+        unsigned length = boundary - cell->start;
+        if(boundary < paragraph->length)
+            --length; /* Padding before the next separator. */
+        OSStatus status = WrapTableCell(editor, paragraph, table, column, length);
+        if(status != noErr)
+            return status;
+    }
+    paragraph->breaks[paragraph->count - 1] = paragraph->length;
+    return noErr;
 }
 
 /* Every span starts its own ATSUI layout. At an aligned checkpoint (or
@@ -773,6 +990,8 @@ static LayoutSpan *Layout(Editor *editor, unsigned start)
     paragraph->length = end - start;
     paragraph->heading = 0;
     for(unsigned i = start; i < end; ++i) {
+        if(IsPreviewTableCell(editor->styles[i]))
+            continue;
         unsigned level = editor->styles[i] & kMarkdownHeadingMask;
         if(level > 0 && level < 5 && (paragraph->heading == 0 || level < paragraph->heading))
             paragraph->heading = level;
@@ -780,7 +999,9 @@ static LayoutSpan *Layout(Editor *editor, unsigned start)
     if(paragraph->length == 0) {
         paragraph->count = 1;
     } else {
-        status = Wrap(editor, paragraph);
+        status = LayoutPreviewTable(editor, paragraph);
+        if(status == noErr && paragraph->table == NULL)
+            status = Wrap(editor, paragraph);
         if(status != noErr) {
             editor->layoutError = status;
             DisposeLayout(paragraph);
@@ -952,10 +1173,23 @@ static unsigned HitLine(Editor *editor, Position row, Fixed x, Boolean *trailing
     return row.start + offset;
 }
 
+static RowMetrics SpanRowMetrics(const Editor *editor, const LayoutSpan *span, unsigned line)
+{
+    RowMetrics metrics = editor->metrics[span != NULL ? span->heading : 0];
+    if(span != NULL && span->table != NULL) {
+        if(line == 0) {
+            metrics.baseline += kTableRowPadding;
+            metrics.height += kTableRowPadding;
+        }
+        if(line + 1 == span->count)
+            metrics.height += kTableRowPadding;
+    }
+    return metrics;
+}
+
 static RowMetrics MetricsAt(Editor *editor, Position row)
 {
-    LayoutSpan *span = Layout(editor, row.start);
-    return editor->metrics[span != NULL ? span->heading : 0];
+    return SpanRowMetrics(editor, Layout(editor, row.start), row.line);
 }
 
 /* Typewriter mode may deliberately leave blank paper above the first row.
@@ -1109,11 +1343,42 @@ static void ScrollTo(Editor *editor, Position position)
     }
 }
 
+Boolean EditorRenderPreview(Editor *preview, const Editor *source, Boolean keepPosition)
+{
+    MarkdownPreview rendered;
+    if(!MarkdownRender(Source(source), source->length, kDocumentTextLimit, &rendered))
+        return false;
+    Size size = rendered.length * sizeof(*rendered.text);
+    if(keepPosition && preview->length == rendered.length &&
+       (size == 0 || (memcmp(Source(preview), rendered.text, size) == 0 &&
+                      memcmp(preview->styles, rendered.styles, size) == 0))) {
+        free(rendered.text);
+        free(rendered.styles);
+        return true;
+    }
+    Handle text = NewHandle(size);
+    if(text == NULL) {
+        free(rendered.text);
+        free(rendered.styles);
+        return false;
+    }
+    HLock(text);
+    if(size != 0)
+        memcpy(*text, rendered.text, size);
+    free(rendered.text);
+    unsigned offset = keepPosition ? SourceOffset(preview, preview->top) : 0;
+    ReplaceDocument(preview, text, rendered.length, false, rendered.styles, NULL, 0);
+    if(offset != 0)
+        ScrollTo(preview, PositionAt(preview, offset < rendered.length ? offset : rendered.length));
+    return true;
+}
+
 Boolean EditorSetTypography(Editor *editor, EditorTypography typography)
 {
     if(editor->typography.family == typography.family &&
        editor->typography.points == typography.points &&
-       editor->typography.lineSpacing == typography.lineSpacing)
+       editor->typography.lineSpacing == typography.lineSpacing &&
+       editor->typography.monospace == typography.monospace)
         return true;
     ATSUFontID font;
     if(ATSUFONDtoFontID(typography.family, normal, &font) != noErr)
@@ -1252,6 +1517,101 @@ static Boolean FocusDimsRow(const Editor *editor, Position row, Position focus,
     return false;
 }
 
+static void PaintPreviewListMarkers(const Editor *editor, LayoutSpan *span, Position row,
+                                    Fixed x, short baseline)
+{
+    unsigned start = LineOffset(span, row.line), end = span->breaks[row.line];
+    for(unsigned i = start; i < end; ++i) {
+        uint16_t style = editor->styles[row.start + i];
+        if(!IsPreviewMarker(style))
+            continue;
+        short left = (x + CaretX(span, row.line, i)) >> 16;
+        short right = ((x + CaretX(span, row.line, i + 1)) >> 16) - kPreviewMarkerGap;
+        Boolean task = (style & kMarkdownTask) != 0;
+        short side = task ? 9 : 4;
+        if(editor->typography.points >= 16)
+            side += task ? 2 : 1;
+        if(side > right - left)
+            side = right - left;
+        if(side < 3)
+            continue;
+        short bottom = task ? baseline + 1 : baseline - 1;
+        Rect box = {bottom - side, right - side, bottom, right};
+        PenNormal();
+        RGBForeColor(&editor->theme->secondary);
+        if(task)
+            FrameRect(&box);
+        else
+            PaintOval(&box);
+        if((style & kMarkdownTaskChecked) && side >= 6) {
+            MoveTo(box.left + 2, box.top + side / 2);
+            LineTo(box.left + side / 2 - 1, box.bottom - 3);
+            LineTo(box.right - 2, box.top + 2);
+        }
+    }
+}
+
+static OSStatus PaintTableLine(Editor *editor, const LayoutSpan *span, unsigned line,
+                               short left, short top, RowMetrics metrics)
+{
+    TableRow *table = span->table;
+    short bottom = top + metrics.height, right = left + table->width;
+    if(table->header) {
+        Rect header = {top, left, bottom, right};
+        RGBForeColor(&editor->theme->panel);
+        PaintRect(&header);
+    }
+    RGBForeColor(&editor->theme->divider);
+    PenNormal();
+    for(unsigned column = 0; column <= table->columns; ++column) {
+        short edge = left + TableColumnEdge(table, column);
+        MoveTo(edge, top);
+        LineTo(edge, bottom - 1);
+    }
+    if(line == 0) {
+        MoveTo(left, top);
+        LineTo(right, top);
+    }
+    if(table->last && line + 1 == span->count) {
+        MoveTo(left, bottom - 1);
+        LineTo(right, bottom - 1);
+    }
+
+    if(editor->tableClip == NULL)
+        editor->tableClip = NewRgn();
+    if(editor->tableClip == NULL)
+        return memFullErr;
+    GetClip(editor->highlight);
+    OSStatus status = noErr;
+    Fixed baseline = (Fixed)(top + metrics.baseline) << 16;
+    for(unsigned column = 0; column < table->columns && status == noErr; ++column) {
+        const TableCell *cell = &table->cells[column];
+        if(line >= cell->lines)
+            continue;
+        Rect clip = {top, left + TableColumnEdge(table, column) + 1, bottom,
+                     left + TableColumnEdge(table, column + 1)};
+        RectRgn(editor->tableClip, &clip);
+        SectRgn(editor->tableClip, editor->highlight, editor->tableClip);
+        SetClip(editor->tableClip);
+        unsigned start = line == 0 ? 0 : cell->breaks[line - 1];
+        unsigned length = cell->breaks[line] - start;
+        Fixed x = (Fixed)(clip.left + kTablePadding - 1) << 16;
+        if(cell->align != kPreviewAlignLeft) {
+            ATSUTextMeasurement before, after, ascent, descent;
+            if(ATSUMeasureText(cell->layout, start, length, &before, &after,
+                               &ascent, &descent) == noErr) {
+                Fixed width = (Fixed)(clip.right - clip.left + 1 - 2 * kTablePadding) << 16;
+                Fixed gap = width - (after - before);
+                if(gap > 0)
+                    x += cell->align == kPreviewAlignRight ? gap : gap / 2;
+            }
+        }
+        status = ATSUDrawText(cell->layout, start, length, x, baseline);
+    }
+    SetClip(editor->highlight);
+    return status;
+}
+
 static Boolean PaintText(Editor *editor, const Rect *text)
 {
     editor->layoutError = noErr;
@@ -1259,7 +1619,7 @@ static Boolean PaintText(Editor *editor, const Rect *text)
     RGBBackColor(&editor->theme->page);
     EraseRect(text);
     Position position = editor->top;
-    Position focus = CaretRow(editor);
+    Position focus = {(unsigned)-1, 0};
     unsigned paragraphStart = editor->caret, paragraphEnd = editor->caret;
     if(editor->focusMode == kEditorFocusParagraph) {
         const UniChar *source = Source(editor);
@@ -1274,9 +1634,18 @@ static Boolean PaintText(Editor *editor, const Rect *text)
         LayoutSpan *paragraph = Layout(editor, position.start);
         if(paragraph == NULL)
             break;
-        RowMetrics metrics = editor->metrics[paragraph->heading];
+        RowMetrics metrics = SpanRowMetrics(editor, paragraph, position.line);
         if(top != contentTop && top + metrics.height > text->bottom)
             break;
+        /* Resolve Line Focus only when painting the caret's span. */
+        if(editor->focusMode == kEditorFocusLine && focus.start == (unsigned)-1 &&
+           editor->caret >= paragraph->start &&
+           editor->caret <= paragraph->start + paragraph->length) {
+            focus = CaretRow(editor);
+            paragraph = Layout(editor, position.start);
+            if(paragraph == NULL)
+                break;
+        }
         short baseline = top + metrics.baseline;
         if(editor->visibleRowCount < kVisibleRowLimit) {
             unsigned visible = editor->visibleRowCount++;
@@ -1284,15 +1653,9 @@ static Boolean PaintText(Editor *editor, const Rect *text)
             editor->visibleRowTops[visible] = top + editor->view.top - text->top;
             editor->visibleRowHeights[visible] = metrics.height;
         }
-        if(position.start == focus.start && position.line == focus.line) {
-            editor->rowTopRow = focus;
-            editor->rowTopViewport = editor->top;
-            editor->cachedRowTop = top + editor->view.top - text->top;
-            editor->rowTopKnown = true;
-        }
-        Fixed x = (Fixed)text->left << 16;
-        Boolean dimmed = FocusDimsRow(editor, position, focus, paragraphStart, paragraphEnd,
-                                      LineOffset(paragraph, position.line));
+        unsigned start = LineOffset(paragraph, position.line);
+        Fixed x = (Fixed)(text->left + PreviewRowInset(editor, paragraph, start)) << 16;
+        Boolean dimmed = FocusDimsRow(editor, position, focus, paragraphStart, paragraphEnd, start);
         if(editor->focusMode != kEditorFocusNone) {
             OSStatus status = StyleLayoutRow(editor, paragraph, position.line, dimmed);
             if(status != noErr) {
@@ -1304,12 +1667,23 @@ static Boolean PaintText(Editor *editor, const Rect *text)
         if(editor->active && selection)
             PaintSelection(editor, paragraph, position, x, baseline);
         if(paragraph->length != 0) {
-            unsigned start = LineOffset(paragraph, position.line);
             unsigned length = paragraph->breaks[position.line] - start;
-            OSStatus status = ATSUDrawText(paragraph->layout, start, length, x, (Fixed)baseline << 16);
+            OSStatus status = paragraph->table != NULL
+                ? PaintTableLine(editor, paragraph, position.line, x >> 16, top, metrics)
+                : ATSUDrawText(paragraph->layout, start, length, x, (Fixed)baseline << 16);
             if(status != noErr) {
                 editor->layoutError = status;
                 break;
+            }
+            if(editor->workspace == NULL) {
+                if(paragraph->table == NULL)
+                    PaintPreviewListMarkers(editor, paragraph, position, x, baseline);
+                if(editor->styles[position.start + start] & kPreviewQuote) {
+                    short edge = text->left + kPreviewIndent / 2;
+                    Rect rule = {top, edge - 1, top + metrics.height, edge + 1};
+                    RGBForeColor(&editor->theme->divider);
+                    PaintRect(&rule);
+                }
             }
         }
         PaintSpelling(editor, paragraph, position, x, baseline + 2, dimmed);
@@ -1333,36 +1707,42 @@ static void PaintCaret(Editor *editor, const Rect *text)
 {
     if(!editor->active || editor->anchor != editor->caret)
         return;
+    /* A caret beyond the indexed text cannot be on the painted page. */
+    if(!editor->splitsKnown && editor->caret > editor->splitScanStart)
+        return;
     Position caret = CaretRow(editor);
     short top;
     if(!VisibleRowTop(editor, caret, &top))
         return;
     LayoutSpan *span = Layout(editor, caret.start);
     if(span != NULL) {
-        RowMetrics metrics = editor->metrics[span->heading];
+        RowMetrics metrics = SpanRowMetrics(editor, span, caret.line);
         PaintSelection(editor, span, caret, (Fixed)text->left << 16,
                        top + metrics.baseline);
     }
 }
 
-void EditorDraw(Editor *editor)
+void EditorDraw(Editor *editor, RgnHandle update)
 {
     Rect text = TextBounds(editor);
     Rect canvas = text;
     OffsetRect(&canvas, -text.left, -text.top);
+    Boolean caretOnly = editor->caretOnlyPending && editor->buffer != NULL;
     if(editor->buffer == NULL)
         NewGWorld(&editor->buffer, 0, &canvas, NULL, NULL, useTempMem);
     PixMapHandle pixels = editor->buffer != NULL ? GetGWorldPixMap(editor->buffer) : NULL;
     GetClip(editor->clip);
-    Rect clip;
+    if(caretOnly) {
+        RgnHandle damage = update != NULL ? update : editor->clip;
+        Rect bounds;
 #if TARGET_API_MAC_CARBON
-    GetRegionBounds(editor->clip, &clip);
+        GetRegionBounds(damage, &bounds);
 #else
-    clip = (*editor->clip)->rgnBBox;
+        bounds = (*damage)->rgnBBox;
 #endif
-    Rect clipped;
-    Boolean clipInsideText = SectRect(&clip, &text, &clipped) && EqualRect(&clip, &clipped);
-    Boolean caretOnly = editor->caretOnlyPending && editor->buffer != NULL && clipInsideText;
+        Rect clipped;
+        caretOnly = SectRect(&bounds, &text, &clipped) && EqualRect(&bounds, &clipped);
+    }
     editor->caretOnlyPending = false;
     Boolean more = editor->moreBelow;
     if(pixels != NULL && LockPixels(pixels)) {
@@ -1473,6 +1853,31 @@ static void ClickScrollbar(Editor *editor, Point point)
                      : PositionAt(editor, maximum * value / kScrollbarMax));
             break;
         }
+    }
+}
+
+void EditorPreviewClick(Editor *preview, Point point)
+{
+    if(ControlVisible(preview->scrollbar) && TestControl(preview->scrollbar, point) != 0)
+        ClickScrollbar(preview, point);
+}
+
+void EditorHidePreview(Editor *preview)
+{
+    if(ControlVisible(preview->scrollbar))
+        HideControl(preview->scrollbar);
+}
+
+void EditorPreviewKey(Editor *preview, unsigned char key)
+{
+    switch(key) {
+        case 0x01: ScrollTo(preview, (Position){0}); break; /* Home */
+        case 0x04: ScrollTo(preview, BottomPage(preview)); break; /* End */
+        case 0x0b: EditorScrollLines(preview, -PageSteps(preview)); break;
+        case 0x0c:
+        case ' ': EditorScrollLines(preview, PageSteps(preview)); break;
+        case 0x1e: EditorScrollLines(preview, -1); break;
+        case 0x1f: EditorScrollLines(preview, 1); break;
     }
 }
 
@@ -1858,7 +2263,7 @@ void EditorClick(Editor *editor, const EventRecord *event)
                 Select(editor, end, trailing, true);
             }
             if(changed || scroll != 0) {
-                EditorDraw(editor);
+                EditorDraw(editor, NULL);
 #if TARGET_API_MAC_CARBON
                 GrafPtr port;
                 GetPort(&port);
@@ -2029,12 +2434,12 @@ static Boolean Splice(Editor *editor, unsigned start, unsigned end, const UniCha
     unsigned removed = end - start;
     if(removed == 0 && count == 0)
         return true;
-    unsigned bytes = UTF8Length(insert, count);
-    unsigned oldBytes = removed != 0 ? UTF8Length(Source(editor) + start, removed) : 0;
-    unsigned newLength = editor->length - removed + count;
-    if(bytes > kTextFileLimit || oldBytes > editor->utf8Length ||
-       editor->utf8Length - oldBytes + bytes > kTextFileLimit ||
-       !Reserve(editor, newLength)) {
+    unsigned retained = editor->length - removed;
+    const UniChar *source = Source(editor);
+    if(count > kDocumentTextLimit - retained || !ValidText(insert, count) ||
+       (start < editor->length && (source[start] & 0xfc00) == 0xdc00) ||
+       (end < editor->length && (source[end] & 0xfc00) == 0xdc00) ||
+       !Reserve(editor, retained + count)) {
         SysBeep(1);
         return false;
     }
@@ -2085,8 +2490,8 @@ static Boolean Splice(Editor *editor, unsigned start, unsigned end, const UniCha
             editor->styles[start + i] = style;
         }
     }
-    editor->length = newLength;
-    editor->utf8Length = editor->utf8Length - oldBytes + bytes;
+    editor->length = retained + count;
+    ++editor->revision;
     if(record) {
         ClearHistory(&editor->redo);
         if(merge)
@@ -2863,7 +3268,7 @@ void EditorReviewSpelling(Editor *editor, WindowRef window,
         SetPortWindowPort(window);
         if(hasMark)
             SelectMatch(editor, mark.start, mark.end - mark.start);
-        EditorDraw(editor);
+        EditorDraw(editor, NULL);
 #if TARGET_API_MAC_CARBON
         QDFlushPortBuffer(GetWindowPort(window), NULL);
 #endif
@@ -3009,7 +3414,7 @@ static unsigned ReplaceAll(Editor *editor, DocumentQuery query,
     if(matches == 0)
         return 0;
     long delta = (long)matches * ((long)insertLength - (long)query.queryLength);
-    if((long)editor->length + delta > kTextFileLimit) {
+    if((long)editor->length + delta > kDocumentTextLimit) {
         SysBeep(1);
         return 0;
     }
@@ -3269,16 +3674,15 @@ static Boolean CopySelection(Editor *editor, unsigned start, unsigned end)
 static Boolean InsertTransferText(Editor *editor, unsigned start, unsigned end, Handle data,
                                   long bytes, OSType flavor)
 {
-    if(bytes <= 0 || bytes > 2 * kTextFileLimit)
+    long limit = flavor == 'utf8' ? kMaxEncodedTextBytes : 2 * kDocumentTextLimit;
+    if(bytes <= 0 || bytes > limit)
         return false;
     Handle text = data;
     if(flavor == 'utf8') {
-        if(bytes > kTextFileLimit || DecodeTextFile(data, &text) != noErr)
+        if(DecodeTextFile(data, &text) != noErr)
             return false;
         bytes = GetHandleSize(text);
     } else if(flavor == 'TEXT') {
-        if(bytes > kTextFileLimit)
-            return false;
         text = NewHandle(bytes * sizeof(UniChar));
         if(text == NULL)
             return false;
@@ -3710,6 +4114,60 @@ void EditorActivate(Editor *editor, Boolean active)
 }
 
 #ifdef LINEWREN_SMOKE_TEST
+Boolean EditorPreviewGeometryMatches(Editor *editor)
+{
+    const UniChar *text = Source(editor);
+    unsigned markers = 0, quotes = 0, tableRows = 0;
+    short tableWidth = 0;
+    for(unsigned at = 0; at < editor->length;) {
+        unsigned style = editor->styles[at];
+        LayoutSpan *span = Layout(editor, at);
+        if(span == NULL || editor->layoutError != noErr)
+            return false;
+        short inset = PreviewRowInset(editor, span, 0);
+        if(span->table != NULL) {
+            const TableRow *table = span->table;
+            if(tableRows == 0)
+                tableWidth = table->width;
+            if(table->width != tableWidth || table->columns != 3 ||
+               table->header != (tableRows == 0) || table->last != (tableRows == 2) ||
+               table->cells[1].align != kPreviewAlignCenter ||
+               table->cells[2].align != kPreviewAlignRight)
+                return false;
+            if((tableRows == 1 && table->cells[1].lines < 2) ||
+               (tableRows == 2 && table->cells[1].lines != 0))
+                return false;
+            RowMetrics body = editor->metrics[span->heading];
+            for(unsigned line = 0; line < span->count; ++line) {
+                Position row = {at, line};
+                RowMetrics metrics = MetricsAt(editor, row);
+                short before = line == 0 ? kTableRowPadding : 0;
+                short after = line + 1 == span->count ? kTableRowPadding : 0;
+                unsigned visible = VisibleRowIndex(editor, row);
+                if(metrics.baseline != body.baseline + before ||
+                   metrics.height != body.height + before + after ||
+                   (visible < editor->visibleRowCount &&
+                    editor->visibleRowHeights[visible] != metrics.height))
+                    return false;
+            }
+            ++tableRows;
+        } else if(IsPreviewMarker(style)) {
+            short label = inset + (CaretX(span, 0, 1) >> 16);
+            if(label != kPreviewIndent)
+                return false;
+            ++markers;
+        } else if(style & kPreviewQuote) {
+            if(inset != kPreviewIndent)
+                return false;
+            ++quotes;
+        }
+        at += span->length;
+        if(at < editor->length && text[at] == '\r')
+            ++at;
+    }
+    return markers == 3 && quotes == 1 && tableRows == 3;
+}
+
 Boolean EditorIsEmpty(Editor *editor) { return editor->length == 0; }
 
 Boolean EditorSelectionAt(Editor *editor, unsigned anchor, unsigned caret)
@@ -3740,7 +4198,8 @@ Boolean EditorTypographyMatches(Editor *editor, EditorTypography typography)
            ATSUGetAttribute(body, kATSUSizeTag, sizeof(bodySize), &bodySize, &size) == noErr &&
            ATSUGetAttribute(title, kATSUSizeTag, sizeof(titleSize), &titleSize, &size) == noErr &&
            actualFont == expectedFont && bodySize == (Fixed)typography.points << 16 &&
-           titleSize == (Fixed)(typography.points + kTitlePoints - kBodyPoints) << 16;
+           titleSize == (Fixed)MarkdownPointSize(typography.monospace ? 0 : 1,
+                                                typography.points) << 16;
 }
 
 static short FirstLetterGap(Editor *editor, short row)
@@ -3825,7 +4284,7 @@ static const char *CheckMouseAndWordSelection(Editor *editor)
     dark.page = (RGBColor){0x1919, 0x1919, 0x1919};
     dark.text = (RGBColor){0xbdbd, 0xbdbd, 0xbdbd};
     EditorSetTheme(editor, &dark);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     Boolean colored = false, ink = false;
     for(short y = editor->view.top; y < editor->view.top + editor->metrics[0].height; ++y) {
         for(short h = x - 4; h <= x + 4; ++h) {
@@ -3911,7 +4370,7 @@ static const char *CheckDeferredReflow(Editor *editor, WindowRef window,
     unsigned long then = TickCount();
     if(!ReplaceRange(editor, 10, 11, &wider, 1, 11, true))
         return "FAIL: could not edit the long line";
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     *visibleTicks = TickCount() - then;
     if(editor->layoutError != noErr || editor->splitsKnown ||
        editor->splitScanStart >= length / 2 || Source(editor)[10] != wider || editor->caret != 11)
@@ -3919,7 +4378,7 @@ static const char *CheckDeferredReflow(Editor *editor, WindowRef window,
 
     unsigned scanned = editor->splitScanStart, count = editor->splitCount;
     editor->anchor = editor->caret = length;
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->splitsKnown || editor->splitScanStart != scanned)
         return "FAIL: painting an offscreen caret completed the tail";
     editor->anchor = editor->caret = 11;
@@ -3932,7 +4391,7 @@ static const char *CheckDeferredReflow(Editor *editor, WindowRef window,
     if(!ReplaceRange(editor, 11, 12, &wider, 1, 12, true) || editor->splitsKnown ||
        editor->splitScanStart >= advanced || Source(editor)[11] != wider)
         return "FAIL: a second edit did not restart pending reflow";
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     for(unsigned batch = 0; !editor->splitsKnown && batch < kMaxSplits; ++batch)
         EditorIdle(editor);
     if(editor->layoutError != noErr || !MatchesFullReflow(editor))
@@ -3948,7 +4407,7 @@ static const char *CheckDeferredReflow(Editor *editor, WindowRef window,
     then = TickCount();
     Boolean edited = ReplaceRange(editor, 12, 12, paste, inserted, 12 + inserted, true);
     free(paste);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     *pasteTicks = TickCount() - then;
     if(!edited || editor->layoutError != noErr || editor->caret != 12 + inserted)
         return "FAIL: multiline insertion did not repaint the caret";
@@ -4159,7 +4618,7 @@ static const char *CheckWritingSurface(Editor *editor)
 
     Select(editor, editor->length, true, false);
     Position endTop = editor->top;
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->top.start != endTop.start || editor->top.line != endTop.line)
         return "FAIL: drawing the typewriter document end snapped away from the caret";
     RGBColor dimColor;
@@ -4201,7 +4660,7 @@ static const char *CheckWritingSurface(Editor *editor)
            (editor->view.bottom - editor->view.top)) >= 2)
         return "FAIL: short typewriter note did not place the caret row at the focus line";
     endTop = editor->top;
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->top.start != endTop.start || editor->top.line != endTop.line ||
        ContentTop(editor) != focusTop)
         return "FAIL: short typewriter note did not keep a stable viewport";
@@ -4261,7 +4720,7 @@ static const char *CheckSpellingWorkflow(Editor *editor)
     Point point = {bounds.top + 2, bounds.left + (CaretX(span, 0, 4) >> 16)};
     if(SpellingAtPoint(editor, point) != 0)
         return "FAIL: could not hit the first spelling mark";
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->layoutError != noErr)
         return "FAIL: could not draw the spelling marks";
     SpellingSuggestion suggestions[kSuggestionCount];
@@ -4331,6 +4790,54 @@ static const char *CheckSpellingWorkflow(Editor *editor)
     return NULL;
 }
 
+const char *EditorSmokeCursor(Editor *editor, WindowRef window, void (*drawWindow)(WindowRef))
+{
+    static const char prose[] = "A classic Macintosh should render markdown with regular spacing. ";
+    Handle source = NewHandle(kDocumentTextLimit * sizeof(UniChar));
+    if(source == NULL)
+        return "FAIL: allocate the large cursor fixture";
+    UniChar *text = (UniChar *)*source;
+    for(unsigned i = 0; i < kDocumentTextLimit; ++i)
+        text[i] = i < kDocumentTextLimit / 2 && i % 256 == 255
+            ? '\r' : prose[i % (sizeof(prose) - 1)];
+    if(EditorTakeDocument(editor, source, true) != noErr) {
+        DisposeHandle(source);
+        return "FAIL: load the large cursor fixture";
+    }
+
+    ScrollTo(editor, BottomPage(editor));
+    Position row = PositionAt(editor, editor->length - 2);
+    if(!Step(editor, &row, false))
+        return "FAIL: find a wrapped row on the last page";
+    LayoutSpan *paragraph = Layout(editor, row.start);
+    if(paragraph == NULL)
+        return "FAIL: lay out the last page of the cursor fixture";
+    unsigned first = LineOffset(paragraph, row.line), last = paragraph->breaks[row.line];
+    if(last <= first + 2)
+        return "FAIL: the cursor fixture row is too short";
+    unsigned middle = row.start + first + (last - first) / 2;
+    Select(editor, middle, false, false);
+    InvalidateWritingSurface(editor);
+    drawWindow(window);
+
+    gStepCount = 0;
+    EventRecord horizontal = {.what = keyDown, .message = 0x1d};
+    EditorKey(editor, &horizontal);
+    if(editor->caret != middle + 1 || !editor->caretOnlyPending)
+        return "FAIL: a horizontal move did not schedule a caret update";
+    drawWindow(window);
+    if(editor->caretOnlyPending || gStepCount > 1)
+        return "FAIL: horizontal cursor movement walked visible rows during the window update";
+
+    gStepCount = 0;
+    EventRecord vertical = {.what = keyDown, .message = 0x1e};
+    EditorKey(editor, &vertical);
+    drawWindow(window);
+    if(editor->caret >= row.start + first || editor->caretOnlyPending || gStepCount > 2)
+        return "FAIL: vertical cursor movement walked visible rows during the window update";
+    return NULL;
+}
+
 const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
 {
     const char *input = CheckMouseAndWordSelection(editor);
@@ -4363,13 +4870,13 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
     shortFile.name[0] = snprintf((char *)shortFile.name + 1, sizeof(shortFile.name) - 1,
                                  "Linewren-ATS-%08lx-s.md", stamp);
     Boolean shortWritten = false;
-    Handle bytes = NewHandle(kTextFileLimit);
+    Handle bytes = NewHandle(kDocumentTextLimit);
     if(bytes == NULL)
         return "FAIL: allocate the ATSUI fixture";
     memcpy(*bytes, sample, sizeof(sample) - 1);
-    for(unsigned i = sizeof(sample) - 1; i < kTextFileLimit; ++i) {
+    for(unsigned i = sizeof(sample) - 1; i < kDocumentTextLimit; ++i) {
         unsigned column = (i - (sizeof(sample) - 1)) % 256;
-        (*bytes)[i] = i < kTextFileLimit / 2 && column == 255
+        (*bytes)[i] = i < kDocumentTextLimit / 2 && column == 255
                       ? '\n' : prose[column % (sizeof(prose) - 1)];
     }
     const char *result = "FAIL: write the ATSUI Markdown fixture";
@@ -4389,7 +4896,7 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
         goto done;
     long openFreeHeap = FreeMem();
     result = "FAIL: UTF-16 content or Markdown styles missing after open";
-    if(editor->length != kTextFileLimit - 1 || Source(editor)[sizeof(sample) - 4] != 0xe9 ||
+    if(editor->length != kDocumentTextLimit - 1 || Source(editor)[sizeof(sample) - 4] != 0xe9 ||
        editor->styles[2] != (1 | kMarkdownBold) || !(editor->styles[10] & kMarkdownBold))
         goto done;
 
@@ -4423,7 +4930,7 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
         goto done;
 
     result = "FAIL: ATSUI did not paint a scrolling document";
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->layoutError != noErr || !ControlVisible(editor->scrollbar) ||
        editor->buffer == NULL)
         goto done;
@@ -4438,43 +4945,16 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
     unsigned long resizedAt = TickCount();
     SizeWindow(window, WindowCanvas(window).right + 60, WindowCanvas(window).bottom, true);
     EditorResize(editor, &view, NULL);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     unsigned long resizeTicks = TickCount() - resizedAt;
     if(SourceOffset(editor, editor->top) > offset || editor->top.start != SpanStart(editor, offset))
         goto done;
 
     result = "FAIL: ATSUI could not draw the last page of a large file";
     ScrollTo(editor, BottomPage(editor));
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->layoutError != noErr || SourceOffset(editor, editor->top) < editor->length - 1024 ||
        GetControlValue(editor->scrollbar) != kScrollbarMax)
-        goto done;
-
-    result = "FAIL: horizontal cursor movement at the document end walked visible rows";
-    Position endRow = PositionAt(editor, editor->length - 2);
-    paragraph = Layout(editor, endRow.start);
-    if(paragraph == NULL)
-        goto done;
-    unsigned rowFirst = LineOffset(paragraph, endRow.line);
-    unsigned rowLast = paragraph->breaks[endRow.line];
-    if(rowLast <= rowFirst + 2)
-        goto done;
-    Select(editor, endRow.start + rowFirst + (rowLast - rowFirst) / 2, false, false);
-    InvalidateWritingSurface(editor);
-    EditorDraw(editor);
-    gStepCount = 0;
-    EventRecord horizontal = {.what = keyDown, .message = 0x1d};
-    EditorKey(editor, &horizontal);
-    EditorDraw(editor);
-    if(gStepCount > 1)
-        goto done;
-
-    result = "FAIL: vertical cursor movement at the document end walked visible rows";
-    gStepCount = 0;
-    EventRecord vertical = {.what = keyDown, .message = 0x1e};
-    EditorKey(editor, &vertical);
-    EditorDraw(editor);
-    if(gStepCount > 2)
         goto done;
 
     result = "FAIL: a large-note keystroke did not repaint and preserve the edit";
@@ -4483,14 +4963,14 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
     EventRecord key = {.what = keyDown, .message = 'V'};
     unsigned long then = TickCount();
     EditorKey(editor, &key);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     unsigned long editTicks = TickCount() - then;
     if(editor->layoutError != noErr || Source(editor)[2] != 'V' || editor->caret != 3)
         goto done;
     editor->styleAt -= kStyleDelay;
     then = TickCount();
     EditorIdle(editor);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     unsigned long styleTicks = TickCount() - then;
     long styleFreeHeap = gStyleFreeHeap;
     if(editor->layoutError != noErr || !(editor->styles[2] & kMarkdownBold))
@@ -4501,17 +4981,17 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
     Select(editor, longLine + 1, false, true);
     then = TickCount();
     EditorKey(editor, &key);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     unsigned long longTicks = TickCount() - then;
     if(editor->layoutError != noErr || Source(editor)[longLine] != 'V')
         goto done;
     EditorCommand(editor, kUndoItem);
-    unsigned firstLong = kTextFileLimit / 2 + 16;
+    unsigned firstLong = kDocumentTextLimit / 2 + 16;
     Select(editor, firstLong, false, false);
     Select(editor, firstLong + 1, false, true);
     then = TickCount();
     EditorKey(editor, &key);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     unsigned long earlyTicks = TickCount() - then;
     if(editor->layoutError != noErr || Source(editor)[firstLong] != 'V')
         goto done;
@@ -4531,7 +5011,7 @@ const char *EditorSmokeTest(Editor *editor, char *timing, unsigned timingSize)
     EditorActivate(editor, false);
     RGBBackColor(&editor->theme->page);
     EraseRect(&editor->view);
-    EditorDraw(editor);
+    EditorDraw(editor, NULL);
     if(editor->layoutError != noErr || ControlVisible(editor->scrollbar))
         goto done;
     EditorScrollLines(editor, 5);

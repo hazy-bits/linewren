@@ -32,12 +32,14 @@ has been used on PowerPC Tiger. Leopard validation is pending.
 ### Make room for the words
 
 - **Focus Layout** hides the sidebar, outline, and footer for a clean writing
-  surface.
+  surface. It hides any open preview until you leave Focus Layout.
 - Independent **Line Focus** and **Paragraph Focus** modes dim the surrounding
   text without changing it.
 - **Typewriter Scrolling** keeps the current line comfortably positioned.
 - Choose a light or dark theme, any installed typeface, and the point size that
   suits the display. Show a word count, character count, or neither.
+- Choose **View > Monospace Editor** for fixed-width source text. Toggle it off
+  to return to your selected typeface.
 
 ### Catch mistakes as you write
 
@@ -52,6 +54,15 @@ has been used on PowerPC Tiger. Leopard validation is pending.
 
 - Headings, emphasis, links, quotes, lists, code, tables, task lists, and
   strikethrough are styled live in the editor while the source stays visible.
+- Choose **View > Preview** (**⌘3**) to read a rendered view of your draft
+  alongside the editor, or choose **Preview in Separate Window**. Drag the
+  divider to resize the panes, or double-click it to restore the equal split.
+  The preview follows unsaved edits and scrolls independently. Tables have
+  aligned columns and wrap cell text. The preview displays image alt text and
+  skips raw HTML.
+- **View > HTML Preview** opens an experimental preview when Apple's
+  HTML 3.2 renderer is available. It shows lists, block quotes, and tables
+  using HTML's built-in styling.
 - Apply bold, italic, links, headings, quotes, lists, and tasks from the Edit
   menu. Lists continue and nest naturally as you type.
 - Open Markdown or plain text from Finder, the File menu, or an attached folder.
@@ -89,7 +100,7 @@ modern Mac to make all three release archives.
 See [Mac OS 9 testing](docs/testing-mac-os-9.md), [UTM testing](docs/testing-in-utm.md),
 and [development notes](docs/development.md) for the guest smoke suites and
 source layout. See the [publication checklist](docs/publication.md) for releases
-and the website. Rendered preview and HTML export are later milestones.
+and the website. HTML export is a later milestone.
 
 ## Development disclosure
 

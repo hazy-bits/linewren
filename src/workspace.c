@@ -30,7 +30,7 @@
 enum {
     kRows = 64, kRowHeight = 19, kFirstRow = 31, kPagerHeight = 24,
     kMaxDepth = 24, kAutosaveDelay = 75, kExternalCheckDelay = 180, kRecoveryDelay = 5 * 60,
-    kRecoveryPrefix = 9
+    kRecoveryPrefix = 9, kSearchBatchEntries = 32
 };
 
 typedef struct SidebarFolder {
@@ -59,6 +59,11 @@ typedef struct {
     long size;
 } DiskStamp;
 
+typedef struct {
+    long directory;
+    unsigned nextEntry;
+} SearchFolder;
+
 struct Workspace {
     FSSpec file;
 #if !TARGET_API_MAC_CARBON
@@ -79,6 +84,9 @@ struct Workspace {
     Str255 status;
     SidebarFolder *roots;
     SidebarFolder *expanded;
+    SidebarFolder *searchRoot;
+    unsigned searchDepth;
+    SearchFolder searchFolders[kMaxDepth + 1];
     SidebarEntry rows[kRows];
     short rowCount;
     long firstRow;
@@ -109,7 +117,7 @@ static void FileError(Workspace *workspace, WindowRef window, OSErr error, Boole
     } else if(error == kTextMixedEndingsErr && saving) {
         Status(workspace, window, "\pMixed line endings. Use Save As to make an LF copy.");
     } else if(error == kTextTooLargeErr) {
-        Status(workspace, window, "\pThis file exceeds Linewren's 192 KiB limit.");
+        Status(workspace, window, "\pThis file exceeds Linewren's document length limit.");
     } else if(saving && (error == wPrErr || error == vLckdErr || error == fLckdErr ||
                          error == permErr || error == afpAccessDenied)) {
         Status(workspace, window, workspace->readOnly
@@ -532,39 +540,43 @@ static Boolean NameMatches(const FSSpec *file, const SearchField *query)
     return DocumentNextMatch(pattern, 0) < name.length;
 }
 
-static void SearchFolder(short volume, long directory, short depth, const SearchField *query,
-                         FSSpec *files, unsigned capacity, unsigned *count)
+Boolean WorkspaceBeginSearch(Workspace *workspace)
 {
-    if(depth > kMaxDepth || *count == capacity)
-        return;
-    for(long index = 1; index <= 32767 && *count < capacity; ++index) {
-        SidebarEntry entry;
-        if(ReadWorkspaceEntry(volume, directory, (short)index, &entry) != noErr)
-            break;
-        const FSSpec *file = &entry.file;
-        if(entry.kind == kFolderRow) {
-            SearchFolder(volume, entry.directory, depth + 1, query, files, capacity, count);
-        } else if(entry.kind == kFileRow && NameMatches(file, query)) {
-            Boolean duplicate = false;
-            for(unsigned i = 0; i < *count; ++i)
-                duplicate |= files[i].vRefNum == file->vRefNum &&
-                             files[i].parID == file->parID &&
-                             EqualString(files[i].name, file->name, false, true);
-            if(duplicate)
-                continue;
-            files[(*count)++] = *file;
-        }
-    }
+    workspace->searchRoot = workspace->roots;
+    workspace->searchDepth = 0;
+    return workspace->searchRoot != NULL;
 }
 
-unsigned WorkspaceSearch(Workspace *workspace, const SearchField *query,
-                         FSSpec *files, unsigned capacity)
+Boolean WorkspaceSearchBatch(Workspace *workspace, const SearchField *query,
+                             FSSpec *files, unsigned capacity, unsigned *count)
 {
-    unsigned count = 0;
-    for(SidebarFolder *root = workspace->roots; root != NULL && count < capacity;
-        root = root->next)
-        SearchFolder(root->volume, root->directory, 0, query, files, capacity, &count);
-    return count;
+    unsigned long started = TickCount();
+    for(unsigned visited = 0; visited < kSearchBatchEntries &&
+        workspace->searchRoot != NULL && *count < capacity; ++visited) {
+        SidebarFolder *root = workspace->searchRoot;
+        if(workspace->searchDepth == 0)
+            workspace->searchFolders[workspace->searchDepth++] = (SearchFolder){root->directory, 1};
+        SearchFolder *folder = &workspace->searchFolders[workspace->searchDepth - 1];
+        SidebarEntry entry;
+        if(folder->nextEntry > 32767 ||
+           ReadWorkspaceEntry(root->volume, folder->directory, (short)folder->nextEntry++, &entry) != noErr) {
+            if(--workspace->searchDepth == 0)
+                workspace->searchRoot = root->next;
+        } else if(entry.kind == kFolderRow && workspace->searchDepth <= kMaxDepth) {
+            workspace->searchFolders[workspace->searchDepth++] = (SearchFolder){entry.directory, 1};
+        } else if(entry.kind == kFileRow && NameMatches(&entry.file, query)) {
+            Boolean duplicate = false;
+            for(unsigned i = 0; i < *count; ++i)
+                duplicate |= files[i].vRefNum == entry.file.vRefNum &&
+                             files[i].parID == entry.file.parID &&
+                             EqualString(files[i].name, entry.file.name, false, true);
+            if(!duplicate)
+                files[(*count)++] = entry.file;
+        }
+        if(TickCount() != started)
+            break;
+    }
+    return workspace->searchRoot != NULL && *count < capacity;
 }
 
 static void DrawLabel(short x, short y, short width, ConstStr255Param text)
@@ -1031,6 +1043,10 @@ static void DetachFolder(Workspace *workspace, const SidebarEntry *entry)
         SidebarFolder *root = *link;
         if(root->volume == volume && root->directory == entry->directory) {
             *link = root->next;
+            if(workspace->searchRoot == root) {
+                workspace->searchRoot = root->next;
+                workspace->searchDepth = 0;
+            }
             DisposePtr((Ptr)root);
             return;
         }
@@ -2156,7 +2172,10 @@ static const char *CheckSidebar(Editor *editor, WindowRef window, const FSSpec *
     plainCreated = true;
     WorkspaceRefreshSidebar(workspace, window);
     FSSpec found[4];
-    unsigned matches = WorkspaceSearch(workspace, &(SearchField){u"plain", 5}, found, 4);
+    unsigned matches = 0;
+    WorkspaceBeginSearch(workspace);
+    while(WorkspaceSearchBatch(workspace, &(SearchField){u"plain", 5}, found, 4, &matches))
+        ;
     if(matches != 1 || !EqualString(found[0].name, plain.name, false, true))
         goto done;
     FSSpec roots[4];
@@ -2272,6 +2291,112 @@ static const char *CheckFileFormat(Editor *editor, WindowRef window, const FSSpe
     }
     FSpDelete(file);
     return failure;
+}
+
+const char *WorkspaceSmokeTextLimit(Editor *editor, WindowRef window)
+{
+    const unsigned units = kDocumentTextLimit - 1;
+    FSSpec file, recoveryFolder;
+    if(HGetVol(NULL, &file.vRefNum, &file.parID) != noErr)
+        return "FAIL: locate the document size fixtures";
+    unsigned long stamp = TickCount();
+    file.name[0] = snprintf((char *)file.name + 1, sizeof(file.name) - 1, "Linewren-size-%08lx.txt", stamp);
+    recoveryFolder = file;
+    recoveryFolder.name[0] = snprintf((char *)recoveryFolder.name + 1, sizeof(recoveryFolder.name) - 1,
+                                     "Linewren-limit-%08lx", stamp);
+    Handle bytes = NewHandle(units);
+    if(bytes == NULL)
+        return "FAIL: allocate the near-limit MacRoman file";
+    Workspace *workspace = EditorWorkspace(editor);
+    Boolean wroteFile = false, madeFolder = false;
+    Editor *restored = NULL;
+    const char *result = "FAIL: open the near-limit MacRoman file";
+    memset(*bytes, 0x8e, units); /* MacRoman é expands to two UTF-8 bytes. */
+    wroteFile = WriteTextFile(&file, bytes, NULL) == noErr;
+    if(!wroteFile || WorkspaceOpenMacRoman(editor, window, &file) != noErr)
+        goto done;
+
+    const UniChar edit = '!';
+    unsigned revision = EditorRevision(editor);
+    EditorInsertText(editor, &edit, 1);
+    result = "FAIL: edit and autosave the near-limit MacRoman file";
+    workspace->editedAt -= kAutosaveDelay;
+    WorkspaceIdle(editor, window);
+    if(EditorRevision(editor) == revision || workspace->dirty ||
+       GetHandleSize(workspace->diskBytes) != units + 1 ||
+       (*workspace->diskBytes)[0] != '!' ||
+       memcmp(*workspace->diskBytes + 1, *bytes, units) != 0)
+        goto done;
+    revision = EditorRevision(editor);
+    EditorInsertText(editor, &edit, 1);
+    result = "FAIL: an edit exceeded the normalized document limit";
+    if(EditorRevision(editor) != revision)
+        goto done;
+
+    result = "FAIL: reopen the UTF-8 recovery copy of a large MacRoman file";
+    if(DirCreate(recoveryFolder.vRefNum, recoveryFolder.parID, recoveryFolder.name,
+                 &gRecoveryTestDirectory) != noErr)
+        goto done;
+    madeFolder = true;
+    gRecoveryTestVolume = VolumeReference(recoveryFolder.vRefNum);
+    if(Checkpoint(editor) != noErr)
+        goto done;
+    Rect bounds = {0, 0, 250, 340};
+    OSStatus status;
+    restored = EditorNew(window, &bounds, &status);
+    if(restored == NULL || WorkspaceRestoreRecovery(restored, window, &workspace->recovery) != noErr)
+        goto done;
+    Handle encoded;
+    if(EditorEncodeText(restored, &encoded) != noErr)
+        goto done;
+    Boolean recovered = GetHandleSize(encoded) == 1 + units * 2 && (*encoded)[0] == '!';
+    for(unsigned i = 1; recovered && i < 1 + units * 2; i += 2)
+        recovered = (unsigned char)(*encoded)[i] == 0xc3 && (unsigned char)(*encoded)[i + 1] == 0xa9;
+    DisposeHandle(encoded);
+    if(!recovered)
+        goto done;
+    EditorDelete(restored);
+    restored = NULL;
+    WorkspaceFinishDocument(workspace);
+    FSpDelete(&file);
+    wroteFile = false;
+
+    /* The BOM and two CRLFs exceed the old byte ceiling at one unit below the text limit. */
+    result = "FAIL: allocate the near-limit BOM and CRLF fixture";
+    const unsigned windowsLength = units + 5;
+    SetHandleSize(bytes, windowsLength);
+    if(MemError() != noErr)
+        goto done;
+    memcpy(*bytes, "\xef\xbb\xbf\r\n\r\n", 7);
+    memset(*bytes + 7, 'a', windowsLength - 7);
+    HLock(bytes);
+    result = CheckFileFormat(editor, window, &file, *bytes, windowsLength, false);
+    HUnlock(bytes);
+    if(result != NULL)
+        goto done;
+
+    result = "FAIL: an oversized open replaced the current document";
+    SetHandleSize(bytes, kDocumentTextLimit + 1);
+    if(MemError() != noErr)
+        goto done;
+    memset(*bytes, 'a', kDocumentTextLimit + 1);
+    wroteFile = WriteTextFile(&file, bytes, NULL) == noErr;
+    revision = EditorRevision(editor);
+    if(wroteFile && WorkspaceOpen(editor, window, &file) == kTextTooLargeErr &&
+       EditorRevision(editor) == revision)
+        result = NULL;
+done:
+    if(restored != NULL)
+        EditorDelete(restored);
+    if(madeFolder) {
+        WorkspaceFinishDocument(workspace);
+        FSpDelete(&recoveryFolder);
+        gRecoveryTestDirectory = 0;
+    }
+    if(wroteFile)
+        FSpDelete(&file);
+    DisposeHandle(bytes);
+    return result;
 }
 
 const char *WorkspaceSmokeTest(Editor *editor, WindowRef window, WorkspaceSmokeCheck check)

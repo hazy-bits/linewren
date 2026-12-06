@@ -14,7 +14,10 @@ bare autolinks. Headings, emphasis, links, quotes, lists, code, and table header
 are styled in place while the saved file remains UTF-8 source. Supported non-
 Markdown text files use the same editor without semantic styling.
 
-Linewren reads UTF-8 files up to 192 KiB and writes UTF-8 with LF line endings.
+Linewren limits documents to 196,608 UTF-16 code units after normalizing line
+endings and stripping a UTF-8 BOM. Existing files preserve their supported
+encoding and uniform line endings. New files and recovery copies use UTF-8
+with LF endings.
 Existing files are autosaved with File Manager exchange and an expected-byte
 snapshot prevents overwriting external changes.
 
@@ -23,12 +26,12 @@ keyboard selection, word movement, list continuation and nesting, Markdown bold
 and italic commands, Find and Replace, font selection, adjustable point size,
 themes, wheel scrolling, and resizable windows.
 
-Build and exercise it with:
+Set `CLASSIC_MAC_GUEST` to the test guest's IP address, then build and run:
 
 ```sh
 nix build .#powerpc
-nix run .#classic -- test 192.168.64.5
-nix run .#classic -- run 192.168.64.5
+nix run .#classic -- test "$CLASSIC_MAC_GUEST"
+nix run .#classic -- run "$CLASSIC_MAC_GUEST"
 ```
 
 The guest suite covers editing and Undo, Unicode paste, file round trips,
